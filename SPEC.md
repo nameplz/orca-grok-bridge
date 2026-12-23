@@ -84,7 +84,8 @@ All tool responses must be compact JSON (no bloated raw dumps).
 
 ### 5. Outbound Webhook (`src/webhook.ts`)
 - Subscribes to `agent.status.changed`.
-- Joins sessions on `workspaceListId` (and `sessionId` / `terminalId`).
+- Accepts either workspace ID and prefers an exact provider session ID. Terminal fallback requires a missing session ID and prefers the newest active dispatch. The first valid provider ID binds the dispatch. Conflicting IDs block terminal forwarding in both notification modes.
+- Buffers up to 64 early events for 10 seconds during a relevant launch. Until a new workspace is identified, this can include unrelated events. Rechecks them in arrival order when the launch settles and discards unmatched events even in `all` mode.
 - When `notifyMode === "dispatched"` (default), ignores sessions not in `trackedSessions`.
 - Maps Orca states to 3 normalized states:
   - `state === "blocked" || state === "waiting"` -> `"needs_input"`
@@ -93,7 +94,9 @@ All tool responses must be compact JSON (no bloated raw dumps).
   - Ignores `working`.
 - Debounces rapid state flickers (~1.5s) per session.
 - Best-effort `terminal.read({ terminalId, maxLines: 15 })` wrapped in `try/catch` (strip ANSI, cap at ~1200 chars) so handle disappearance never drops the webhook.
-- Builds deterministic `eventId` (hash of `workspaceListId + sessionId + normalizedState + outcome + tail`). Skips duplicate `eventId` already sent.
+- Uses the dispatch identity for debounce and deduplication. The event ID includes the state start time when available. Otherwise each change advances the transition ID, even if the terminal excerpt stays the same.
+- Suppresses in-flight duplicates. Persists up to 128 recent outcomes and 128 current transitions as hashes, state start times, and outcome labels. A 2xx response confirms delivery. A timeout leaves delivery uncertain. Both suppress duplicate sends. HTTP and connection failures allow a later event to retry.
+- Requires an HTTPS URL without embedded credentials and rejects redirects.
 - Single-shot `POST` to `webhookUrl` with:
   - `Content-Type: application/json`
   - `Authorization: Bearer <webhookBearerToken>`
