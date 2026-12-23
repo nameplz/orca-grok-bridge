@@ -1,0 +1,126 @@
+# orca-grok-bridge — v0.1 Specification
+
+A lightweight, single-plugin bridge connecting **Grok Bot** to a local **Orca IDE** instance on macOS (exposed via Tailscale Funnel, swappable to Named Cloudflare Tunnel with zero code changes).
+
+## Design Goals
+- **Minimal token/usage overhead:** Zero polling; push webhooks only on terminal or needs-input transitions for tracked sessions. Compact JSON responses and minimal 5-tool MCP surface.
+- **Low latency & small codebase:** Single Orca `trusted-worker` plugin written in TypeScript with **zero runtime npm dependencies** (`node:http`, `node:crypto`, `node:child_process` only).
+- **Resilient to Orca lifecycle quirks:** Resident worker (no 5-min idle shutdown), stateless MCP HTTP (survives reloads/reconnects), and graceful handling of stale terminal handles.
+
+## Architecture
+
+### 1. Plugin Manifest (`orca-plugin.json`)
+- Execution level: `trusted-worker`
+- `contributes.events`: `["agent.status.changed"]`
+- `contributes.statusBarItems`: 1 item showing bridge state (e.g., `Grok Bridge: :8787` / `off`). Declaring a status bar item ensures Orca keeps the worker resident (`pluginNeedsResidentWorker`) and prevents the 5-minute idle worker shutdown (`PLUGIN_WORKER_IDLE_REAP_MS`).
+- Minimum required capabilities for `project.list`, `workspace.list`, `workspace.create`, `agent.launch`, `agents.list`, `terminal.list`, `terminal.read`, `terminal.close`, `agent:read`, `secrets`, `storage`.
+- Plugin settings (`contributes.configuration` / `orca.settings`):
+  - `port` (number, default `8787`)
+  - `allowedHosts` (string[], e.g. `["<host>.ts.net"]`; loopback `127.0.0.1:<port>` and `localhost:<port>` always allowed)
+  - `notifyMode` (`"dispatched" | "all"`, default `"dispatched"`)
+  - `webhookUrl` (string, optional until configured)
+  - `orcaBin` (string, default `"orca"`)
+- Encrypted secrets (`orca.secrets`):
+  - `mcpBearerToken` — required Bearer token for inbound `/mcp` requests
+  - `webhookBearerToken` — Bearer token sent in `Authorization` header to Grok Bot webhook routine
+
+### 2. File Structure
+```
+orca-plugin.json
+package.json
+tsconfig.json
+src/
+  worker.ts      # activate/deactivate, status bar, EADDRINUSE backoff retry
+  mcp-http.ts    # stateless Streamable HTTP MCP server on 127.0.0.1:<port>/mcp
+  orca-ops.ts    # 5 MCP tools, trackedSessions store, clientRequestId idempotency, tail-diff cursors
+  webhook.ts     # agent.status.changed listener, debounce, eventId, single-shot POST
+  util.ts        # ANSI strip, constant-time auth, Host validation, safe CLI runner
+  worker.test.ts # unit tests using Orca mock host + simulated clock
+```
+
+### 3. Inbound MCP Server (`src/mcp-http.ts`)
+- Binds strictly to `127.0.0.1:<port>`.
+- **Stateless Streamable HTTP** at `POST /mcp` (JSON-RPC 2.0: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`). Return `405 Method Not Allowed` on `GET /mcp` (no stateful SSE stream).
+- `GET /health` returns `200 {"ok":true}` (no secrets).
+- Security:
+  - Constant-time comparison (`crypto.timingSafeEqual`) against `mcpBearerToken`. Fail closed (`503` or `401`) if token is not configured.
+  - Strict `Host` header check against `allowedHosts` + loopback.
+  - Max request body size `65536` bytes (`413` if exceeded).
+- On plugin reload (`EADDRINUSE`), retry `server.listen` with short exponential backoff (e.g., 100ms, 250ms, 500ms, 1000ms). Close server cleanly in `deactivate()` within the 2s budget.
+
+### 4. MCP Tools (5 tools total)
+All tool responses must be compact JSON (no bloated raw dumps).
+
+1. **`orca_list`**
+   - Args: `{ repo?: string, activeOnly?: boolean }`
+   - Uses Host API (`project.list`, `workspace.list`, `agents.list`, `terminal.list`).
+   - Returns compact list of repos + sessions with `{ workspaceListId, workspaceId, repo, branch, sessionId, terminalId, agent, state, tracked, taskSummary? }`.
+
+2. **`orca_dispatch`**
+   - Args: `{ clientRequestId: string, agent: string, prompt: string, projectId?: string, workspaceId?: string, name?: string, baseBranch?: string, model?: string, effort?: string, taskSummary?: string }`
+   - Idempotent on `clientRequestId` (persisted in `orca.storage`): if already dispatched, return the recorded `{ workspaceListId, workspaceId, terminalId, sessionId, deduplicated: true }` without launching again.
+   - If `workspaceId` is omitted: create a new worktree with `workspace.create({ projectId, name, baseBranch, agent, prompt, setup: "skip" })` (or `orca worktree create --json` when `model`/`effort` flags are specified and not supported by Host API).
+   - If `workspaceId` is provided: launch in existing workspace via `agent.launch` (or `orca agent launch --json` when `model`/`effort` are specified).
+   - Record `{ workspaceListId, workspaceId, terminalId, sessionId, taskSummary, clientRequestId, createdAt }` in `trackedSessions` (`orca.storage`) so outbound webhooks fire for this session.
+
+3. **`orca_send`**
+   - Args: `{ terminalId: string, text: string, enter?: boolean }` (default `enter: true`)
+   - **Unified on `orca terminal send` CLI** (`--text`, `--enter` when `enter !== false`, `--json`) so unfocused workspaces and multi-line bracketed paste work reliably without Host API focus restrictions.
+   - If the handle is stale, resolve live terminals for the tracked `workspaceListId` and include any live `terminalId` hint in the error response.
+
+4. **`orca_read`**
+   - Args: `{ terminalId: string, cursor?: string, maxLines?: number }` (default `maxLines: 80`, max `400`)
+   - Uses Host API `terminal.read({ terminalId, maxLines })`.
+   - Strips ANSI escape codes.
+   - Supports incremental reading via an in-memory tail-diff cursor (`cursor` -> `nextCursor`), returning only new lines since the previous cursor (or the latest `maxLines` if no cursor / buffer rolled over).
+
+5. **`orca_stop`**
+   - Args: `{ terminalId: string, mode?: "interrupt" | "close" }` (default `"interrupt"`)
+   - `"interrupt"`: runs `orca terminal send <terminalId> --interrupt --json`.
+   - `"close"`: calls Host API `terminal.close({ terminalId })` (falling back to `orca terminal close` if needed).
+
+### 5. Outbound Webhook (`src/webhook.ts`)
+- Subscribes to `agent.status.changed`.
+- Joins sessions on `workspaceListId` (and `sessionId` / `terminalId`).
+- When `notifyMode === "dispatched"` (default), ignores sessions not in `trackedSessions`.
+- Maps Orca states to 3 normalized states:
+  - `state === "blocked" || state === "waiting"` -> `"needs_input"`
+  - `state === "done"` and `mainAgent?.outcome` in `["failure", "cancellation", "interruption"]` -> `"failed"`
+  - `state === "done"` (otherwise) -> `"done"`
+  - Ignores `working`.
+- Debounces rapid state flickers (~1.5s) per session.
+- Best-effort `terminal.read({ terminalId, maxLines: 15 })` wrapped in `try/catch` (strip ANSI, cap at ~1200 chars) so handle disappearance never drops the webhook.
+- Builds deterministic `eventId` (hash of `workspaceListId + sessionId + normalizedState + outcome + tail`). Skips duplicate `eventId` already sent.
+- Single-shot `POST` to `webhookUrl` with:
+  - `Content-Type: application/json`
+  - `Authorization: Bearer <webhookBearerToken>`
+  - `X-Automation-Key: <webhookBearerToken>`
+  - 8-second timeout, **no retry on timeout** (avoids double-waking Grok Bot).
+- Payload:
+  ```json
+  {
+    "eventId": "...",
+    "sessionId": "...",
+    "terminalId": "...",
+    "workspaceListId": "...",
+    "repo": "...",
+    "branch": "...",
+    "taskSummary": "...",
+    "state": "done | needs_input | failed",
+    "outcome": "success | failure | ...",
+    "tail": "..."
+  }
+  ```
+
+## Deferred to v0.2 (Explicitly Out of Scope for v0.1)
+- `tui-auto-resume` rate-limit suppression heuristics
+- Git status / HEAD summary attachment in `done` webhooks
+- Temp-file indirection for prompts > 4096 chars
+- Interactive `Setup Bridge` command UI
+- Random `/mcp/<slug>` path and per-IP rate limiting
+
+## Validation
+- Zero runtime dependencies in `package.json`.
+- `orca plugin types .` and `tsc --noEmit` / build pass cleanly.
+- `orca plugin test . --json`, `orca plugin validate . --json`, `orca plugin check . --json`, `orca plugin inspect . --json` pass.
+- Unit tests cover: Bearer auth & Host allowlist, stateless MCP JSON-RPC (`initialize`, `tools/list`, `tools/call`), `clientRequestId` deduplication, tail-diff cursor reads, `notifyMode: "dispatched"` filtering, state/outcome mapping, debounce + `eventId` dedup, and best-effort tail read failure handling.
