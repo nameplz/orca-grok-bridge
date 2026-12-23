@@ -317,8 +317,8 @@ test('CLI worktree dispatch joins the list identity before a provider session ex
     assert.deepEqual(args.slice(0, 8), [
       'worktree',
       'create',
-      '--project',
-      'p',
+      '--repo',
+      'id:p',
       '--name',
       'feature',
       '--setup',
@@ -508,4 +508,17 @@ test('413 flushes and closes before declared or chunked uploads finish', async (
     assert.match(response, /^HTTP\/1\.1 413 /)
     assert.match(response, /Connection: close/i)
   }
+})
+
+test('lost acknowledgment survives restart without a second launch', async () => {
+  const { api } = await mount()
+  let launches = 0
+  const cli = async () => {
+    launches++
+    throw new Error('lost acknowledgment')
+  }
+  const run = async () => (await operations(api, cli)).call('orca_dispatch', { ...dispatch, model: 'm' })
+  await assert.rejects(run)
+  await assert.rejects(run)
+  assert.equal(launches, 1)
 })
