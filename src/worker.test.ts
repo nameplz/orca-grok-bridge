@@ -1,6 +1,11 @@
 import { test, afterEach, mockHost, mountWorker, type TestWorker } from 'orca/testing'
 import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
 import assert from 'node:assert/strict'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { connect } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { bootstrap } from './bootstrap'
 import { createServer, request } from 'node:http'
 import activate, { deactivate } from './worker'
 import { operations } from './orca-ops'
@@ -57,6 +62,16 @@ function fixture(port = 8787) {
   })
 }
 let worker: TestWorker | undefined
+let home: string | undefined
+function sandboxHome() {
+  home ??= mkdtempSync(join(tmpdir(), 'orca-grok-test-'))
+  const dir = join(home, '.config', 'orca-grok-bridge')
+  mkdirSync(dir, { recursive: true })
+  return { home, path: join(dir, 'bootstrap-secrets.json') }
+}
+function activateTestWorker(api: OrcaWorkerApi) {
+  return activate(api, sandboxHome().home)
+}
 const original = { setTimeout, clearTimeout, fetch }
 afterEach(async () => {
   try {
@@ -64,6 +79,8 @@ afterEach(async () => {
     assert.deepEqual(worker?.refusals ?? [], [])
   } finally {
     worker = undefined
+    if (home) rmSync(home, { recursive: true, force: true })
+    home = undefined
     Object.assign(globalThis, original)
   }
 })
@@ -92,7 +109,7 @@ async function freePort() {
 test('loopback server enforces Host, Bearer and body limit, serves stateless MCP', async () => {
   const port = await freePort()
   const host = fixture(port)
-  worker = await mountWorker({ default: activate, deactivate }, { host })
+  worker = await mountWorker({ default: activateTestWorker, deactivate }, { host })
   await flush()
   function send(
     body: string,
@@ -116,6 +133,7 @@ test('loopback server enforces Host, Bearer and body limit, serves stateless MCP
   }
   assert.equal((await send('{}', 'evil')).code, 403)
   assert.equal((await send('{}', undefined, 'Bearer wrong')).code, 401)
+  assert.equal((await send('{}'.padEnd(65536))).code, 200)
   assert.equal((await send('x'.repeat(65537))).code, 413)
   assert.equal((await send('', undefined, '', 'GET')).code, 405)
   assert.deepEqual(await send('', undefined, '', 'GET', '/health'), { code: 200, body: '{"ok":true}' })
@@ -342,7 +360,7 @@ test('reload retries a busy port and releases it on deactivate', async () => {
         return 1
       },
     })
-    worker = await mountWorker({ default: activate, deactivate }, { host })
+    worker = await mountWorker({ default: activateTestWorker, deactivate }, { host })
     await flush()
   } finally {
     globalThis.setTimeout = original.setTimeout
@@ -360,4 +378,134 @@ test('reload retries a busy port and releases it on deactivate', async () => {
     socket.once('error', reject).listen(address.port, '127.0.0.1', resolve),
   )
   socket.close()
+})
+
+test('activation imports trimmed secrets and removes the file before serving MCP', async () => {
+  const { path } = sandboxHome()
+  writeFileSync(
+    path,
+    JSON.stringify({
+      mcpBearerToken: '  inbound-private  ',
+      webhookSecret: ' outbound-private ',
+      webhookBearerToken: '  ',
+    }),
+  )
+  const port = await freePort()
+  const host = fixture(port)
+  const probes: string[] = []
+  worker = await mountWorker(
+    {
+      default(api) {
+        return activateTestWorker({
+          ...api,
+          secrets: {
+            ...api.secrets,
+            async set(key, value) {
+              const socket = connect(port, '127.0.0.1')
+              probes.push(
+                await new Promise<string>((resolve) => {
+                  socket.on('connect', () => resolve('listening'))
+                  socket.on('error', (error: NodeJS.ErrnoException) => resolve(error.code ?? 'unknown'))
+                }),
+              )
+              socket.destroy()
+              await api.secrets.set(key, value)
+            },
+          },
+        })
+      },
+      deactivate,
+    },
+    { host },
+  )
+  assert.deepEqual(probes, ['ECONNREFUSED', 'ECONNREFUSED'])
+  assert.equal(existsSync(path), false)
+  assert.deepEqual(host.data().secrets, {
+    mcpBearerToken: 'inbound-private',
+    webhookBearerToken: 'outbound-private',
+  })
+  assert.deepEqual(worker.logs, ['Imported mcpBearerToken', 'Imported webhookBearerToken'])
+  await flush()
+  const response = await fetch('http://127.0.0.1:' + port + '/mcp', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer inbound-private' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+  })
+  assert.equal(response.status, 200)
+  await response.text()
+})
+
+test('bootstrap prefers the canonical key and ignores non-strings and blanks', async () => {
+  const { api, host } = await mount()
+  const { home, path } = sandboxHome()
+  await bootstrap(api, home)
+  assert.deepEqual(worker!.logs, [])
+  writeFileSync(path, JSON.stringify({ mcpBearerToken: '  ', webhookBearerToken: 123, webhookSecret: false }))
+  await bootstrap(api, home)
+  assert.ok(existsSync(path))
+  assert.deepEqual(host.callsOf('secrets.set'), [])
+  writeFileSync(path, JSON.stringify({ webhookBearerToken: ' primary ', webhookSecret: 'other' }))
+  await bootstrap(api, home)
+  assert.equal(existsSync(path), false)
+  assert.deepEqual(host.data().secrets, { mcpBearerToken: 'secret', webhookBearerToken: 'primary' })
+  assert.deepEqual(worker!.logs, ['Imported webhookBearerToken'])
+})
+
+test('bootstrap rejects symlinks without importing or removing them', async () => {
+  const { api, host } = await mount()
+  const { home, path } = sandboxHome()
+  writeFileSync(path + '.target', '{"mcpBearerToken":"private-value"}')
+  symlinkSync(path + '.target', path)
+  await bootstrap(api, home)
+  assert.ok(existsSync(path))
+  assert.deepEqual(host.callsOf('secrets.set'), [])
+  assert.deepEqual(worker!.logs, ['Secret bootstrap requires a regular file'])
+})
+
+test('malformed JSON and storage errors keep the file and never log input or errors', async () => {
+  const { api, host } = await mount()
+  const { home, path } = sandboxHome()
+  writeFileSync(path, 'private-value invalid JSON')
+  await bootstrap(api, home)
+  assert.ok(existsSync(path))
+  assert.deepEqual(host.callsOf('secrets.set'), [])
+  host.respond('secrets.set', () => {
+    throw new Error('private-value')
+  })
+  writeFileSync(path, '{"mcpBearerToken":"private-value"}')
+  await bootstrap(api, home)
+  assert.ok(existsSync(path))
+  assert.deepEqual(worker!.logs, ['Secret bootstrap failed', 'Secret bootstrap failed'])
+})
+
+test('413 flushes and closes before declared or chunked uploads finish', async () => {
+  const port = await freePort()
+  worker = await mountWorker({ default: activateTestWorker, deactivate }, { host: fixture(port) })
+  await flush()
+  for (const framing of ['Content-Length: 10000000', 'Transfer-Encoding: chunked']) {
+    const response = await new Promise<string>((resolve, reject) => {
+      const socket = connect(port, '127.0.0.1')
+      let text = ''
+      socket.setTimeout(2000, () => socket.destroy(new Error('Server waited for the rest of the upload')))
+      socket.on('error', reject)
+      socket.on('data', (chunk) => (text += chunk))
+      socket.on('end', () => resolve(text))
+      socket.on('connect', () => {
+        socket.write(
+          [
+            'POST /mcp HTTP/1.1',
+            'Host: 127.0.0.1:' + port,
+            'Authorization: Bearer secret',
+            framing,
+            '',
+            '',
+          ].join('\r\n'),
+        )
+        // Leave the body incomplete. Only the server can terminate the exchange.
+        if (framing.startsWith('Transfer')) socket.write('10001\r\n' + 'x'.repeat(65537) + '\r\n')
+      })
+    })
+    assert.match(response, /^HTTP\/1\.1 413 /)
+    assert.match(response, /Connection: close/i)
+  }
 })

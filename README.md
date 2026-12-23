@@ -4,7 +4,15 @@ Orca trusted worker for Grok Bot. It serves stateless MCP over loopback and send
 
 ## Configuration
 
-Use Orca 1.4.314 or later. Provision `mcpBearerToken` and `webhookBearerToken` in the plugin’s encrypted `orca.secrets` store. v0.1 has no setup UI. Without the inbound secret, MCP requests fail closed. Webhooks require both the outbound secret and `webhookUrl`.
+Use Orca 1.4.314 or later. For one-time setup, create a private regular file at `~/.config/orca-grok-bridge/bootstrap-secrets.json` under the Orca worker user’s home directory. Use owner-only permissions (`0600`) and replace the placeholders before starting or restarting the worker.
+
+```json
+{"mcpBearerToken":"<inbound token>","webhookBearerToken":"<outbound token>"}
+```
+
+Before listening, the worker trims and imports either or both non-empty strings into encrypted `orca.secrets`. It accepts `webhookSecret` as a fallback for `webhookBearerToken`. It logs imported key names only and deletes the file after successful import. Symlinks, malformed files, files with no usable tokens and failed imports are left in place.
+
+Without the inbound secret, MCP requests fail closed. Webhooks require both the outbound secret and `webhookUrl`.
 
 - Point the tunnel at `http://127.0.0.1:8787`. Set `allowedHosts` to a JSON string array such as `["bridge.example.ts.net"]` in Orca’s string setting. Include the port if the proxy forwards it. Loopback hosts with the configured port are always allowed.
 - Set `port` to change the listener and restart the worker. Set `orcaBin` to an absolute executable path if Orca’s worker cannot find `orca` on PATH.

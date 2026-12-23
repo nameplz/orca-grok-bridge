@@ -74,11 +74,15 @@ export function httpServer(orca: OrcaWorkerApi, ops: Operations, port: number) {
     const chunks: Buffer[] = []
     let size = 0
     function tooLarge() {
+      req.pause()
+      req.socket.pause()
       res.setHeader('Connection', 'close')
+      res.once('finish', () => req.socket.destroy())
       reply(413)
     }
     if (Number(req.headers['content-length']) > 65536) return tooLarge()
-    for await (const chunk of req) {
+    // Keep the socket alive until the 413 has flushed on early iterator exit.
+    for await (const chunk of req.iterator({ destroyOnReturn: false })) {
       size += chunk.length
       if (size > 65536) return tooLarge()
       chunks.push(chunk)

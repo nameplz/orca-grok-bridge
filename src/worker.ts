@@ -1,10 +1,13 @@
+import { homedir } from 'node:os'
+import { bootstrap } from './bootstrap'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { httpServer } from './mcp-http'
 import { operations } from './orca-ops'
 import { subscribe } from './webhook'
 
 let stop: (() => Promise<void>) | undefined
-export default async function activate(orca: OrcaWorkerApi) {
+export default async function activate(orca: OrcaWorkerApi, home = homedir()) {
+  await bootstrap(orca, home)
   const setting = await orca.settings.get('port')
   const port = typeof setting === 'number' ? setting : 8787
   const ops = await operations(orca)
