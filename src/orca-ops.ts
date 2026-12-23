@@ -6,14 +6,17 @@ import {
   CliError,
   digest,
   object,
+  nonBlankString,
+  operationToken,
   parseLaunch,
   runCli,
   strip,
   ToolError,
 } from './util'
 
-const string = { type: 'string', minLength: 1 },
-  bool = { type: 'boolean' }
+const string = { type: 'string', minLength: 1 }
+const bounded = (maxLength: number) => ({ ...string, maxLength })
+const bool = { type: 'boolean' }
 function tool(
   name: string,
   description: string,
@@ -37,36 +40,36 @@ function tool(
   }
 }
 export const tools = [
-  tool('orca_list', 'List projects and agent sessions.', { repo: string, activeOnly: bool }),
+  tool('orca_list', 'List projects and agent sessions.', { repo: bounded(256), activeOnly: bool }),
   tool(
     'orca_dispatch',
     'Launch in workspaceId or create a worktree in projectId. Reuse clientRequestId on retry.',
     {
-      clientRequestId: { ...string, maxLength: 128 },
-      agent: string,
-      prompt: string,
-      projectId: string,
-      workspaceId: string,
-      name: string,
-      baseBranch: string,
-      model: string,
-      effort: string,
-      taskSummary: { ...string, maxLength: 512 },
+      clientRequestId: bounded(128),
+      agent: bounded(256),
+      prompt: bounded(32768),
+      projectId: bounded(256),
+      workspaceId: bounded(4096),
+      name: bounded(128),
+      baseBranch: bounded(256),
+      model: bounded(128),
+      effort: bounded(64),
+      taskSummary: bounded(512),
     },
     ['clientRequestId', 'agent', 'prompt'],
   ),
   tool(
     'orca_send',
     'Send text to a terminal.',
-    { terminalId: string, text: string, enter: { ...bool, default: true } },
+    { terminalId: bounded(4096), text: bounded(32768), enter: { ...bool, default: true } },
     ['terminalId', 'text'],
   ),
   tool(
     'orca_read',
     'Read recent lines or changes since a cursor.',
     {
-      terminalId: string,
-      cursor: string,
+      terminalId: bounded(4096),
+      cursor: bounded(128),
       maxLines: { type: 'integer', default: 80, minimum: 1, maximum: 400 },
     },
     ['terminalId'],
@@ -74,7 +77,7 @@ export const tools = [
   tool(
     'orca_stop',
     'Interrupt an agent or close its terminal.',
-    { terminalId: string, mode: { type: 'string', enum: ['interrupt', 'close'], default: 'interrupt' } },
+    { terminalId: bounded(4096), mode: { type: 'string', enum: ['interrupt', 'close'], default: 'interrupt' } },
     ['terminalId'],
   ),
 ]
@@ -111,13 +114,19 @@ function validate(name: string, input: unknown): Request {
         ? !Number.isInteger(value) || Number(value) < 1
         : typeof value !== rule.type) ||
       (typeof value === 'string' &&
-        (!value ||
+        (!nonBlankString(value) ||
           value.length > (rule.maxLength ?? Infinity) ||
           value.includes('\0') ||
           (rule.enum && !rule.enum.includes(value))))
     )
       throw new ToolError('Invalid argument: ' + key)
   }
+  if (
+    name === 'orca_dispatch' &&
+    Object.hasOwn(input, 'projectId') &&
+    Object.hasOwn(input, 'workspaceId')
+  )
+    throw new ToolError('Provide only one of projectId or workspaceId')
   return { name, args: input } as Request
 }
 
@@ -139,6 +148,50 @@ type Session = DispatchRecord & {
 type Entry = Session | (DispatchRecord & { state: 'pending' | 'unknown' | 'failed' })
 const retention = 30 * 24 * 60 * 60 * 1000
 const budget = 192 * 1024
+const dispatchQueueLimit = 16
+const cursorLimit = 128
+const cursorBudget = 512 * 1024
+
+function persistedEntry(value: unknown): Entry | undefined {
+  if (!object(value)) return
+  const { clientRequestId, taskSummary, createdAt, completedAt, requestHash, operationId, state = 'started' } = value
+  if (
+    !nonBlankString(clientRequestId) || clientRequestId.length > 128 || clientRequestId.includes('\0') ||
+    typeof taskSummary !== 'string' || taskSummary.length > 512 ||
+    typeof createdAt !== 'number' || !Number.isFinite(createdAt) ||
+    (completedAt !== undefined && (typeof completedAt !== 'number' || !Number.isFinite(completedAt))) ||
+    (requestHash !== undefined && (typeof requestHash !== 'string' || !/^[a-f0-9]{64}$/.test(requestHash))) ||
+    (operationId !== undefined && !operationToken(operationId))
+  )
+    return
+  const record: DispatchRecord = { clientRequestId, taskSummary, createdAt }
+  if (completedAt !== undefined) record.completedAt = completedAt
+  if (requestHash !== undefined) record.requestHash = requestHash
+  if (operationId !== undefined) record.operationId = operationId
+  if (state === 'pending' || state === 'unknown' || state === 'failed') return { ...record, state }
+  const { workspaceListId, workspaceId, terminalId, sessionId } = value
+  if (typeof workspaceListId !== 'string') return
+  const identity = workspaceListId.startsWith('identity:') && wireString(workspaceListId.slice(9))
+  if (
+    state !== 'started' || !wireString(workspaceId) || (!identity && !wireString(workspaceListId)) ||
+    (terminalId !== null && !wireString(terminalId)) ||
+    (sessionId !== null && !wireString(sessionId))
+  )
+    return
+  return { ...record, state, workspaceListId, workspaceId, terminalId, sessionId }
+}
+
+function tailOverlap(previous: string[], current: string[]) {
+  const lines = [...current, null, ...previous]
+  const prefix = new Array<number>(lines.length).fill(0)
+  for (let i = 1; i < lines.length; i++) {
+    let length = prefix[i - 1]!
+    while (length && lines[i] !== lines[length]) length = prefix[length - 1]!
+    if (lines[i] === lines[length]) length++
+    prefix[i] = length
+  }
+  return prefix[lines.length - 1]!
+}
 
 function receipt({ workspaceId, workspaceListId, terminalId, sessionId }: Session, deduplicated: boolean) {
   return { workspaceId, workspaceListId, terminalId, sessionId, deduplicated }
@@ -147,14 +200,13 @@ function receipt({ workspaceId, workspaceListId, terminalId, sessionId }: Sessio
 export async function operations(orca: OrcaWorkerApi, cli = runCli) {
   const host = orca.host
   const stored = await orca.storage.get('trackedSessions')
-  if (stored !== null && !Array.isArray(stored)) throw new Error('Invalid trackedSessions')
-  let records = (stored ?? []).map((row) => {
-    if (!object(row) || typeof row.clientRequestId !== 'string') throw new Error('Invalid dispatch')
-    return { state: 'started', ...row } as Entry
-  })
+  let records = (Array.isArray(stored) ? stored : [])
+    .map(persistedEntry)
+    .filter((row): row is Entry => row !== undefined)
   let stopping = false
   const active = new Set<Promise<unknown>>()
   let queue = Promise.resolve()
+  let queuedDispatches = 0
   function serialize<T>(job: () => Promise<T>) {
     const result = queue.then(job)
     queue = result.then(
@@ -175,7 +227,9 @@ export async function operations(orca: OrcaWorkerApi, cli = runCli) {
   function sessionWhere(test: (s: Session) => boolean) {
     return records.find((s): s is Session => s.state === 'started' && test(s))
   }
-  const cursors = new Map<string, { terminalId: string; lines: string[] }>()
+  type Cursor = { terminalId: string; lines: string[]; bytes: number }
+  const cursors = new Map<string, Cursor>()
+  let cursorBytes = 0
   let statusRevision = 0
   type Status = { revision: number; done: boolean; sessionId?: string; workspaceListId?: string }
   const statuses = new Map<string, Status>()
@@ -320,10 +374,13 @@ export async function operations(orca: OrcaWorkerApi, cli = runCli) {
       if (repo && name !== repo && w.projectId !== repo) continue
       const workspaceId = w.id
       const revision = ++statusRevision
-      const [{ agents }, { terminals }] = await Promise.all([
-        host.call('agents.list', { workspaceId }),
-        host.call('terminal.list', { workspaceId }),
+      const [agentResult, terminalResult] = await Promise.all([
+        host.call('agents.list', { workspaceId }).catch(() => null),
+        host.call('terminal.list', { workspaceId }).catch(() => null),
       ])
+      if (!agentResult) continue
+      const agents = agentResult.agents
+      const terminals = terminalResult?.terminals ?? []
       for (const a of agents) {
         const tracked = match(w.id, a.sessionId, a.terminalId)
         if (tracked) {
@@ -496,12 +553,19 @@ export async function operations(orca: OrcaWorkerApi, cli = runCli) {
     const { lines } = await host.call('terminal.read', { terminalId, maxLines: Math.min(400, maxLines) })
     const current = lines.map(strip)
     const previous = cursor ? cursors.get(cursor) : undefined
-    let overlap = previous?.terminalId === terminalId ? Math.min(previous.lines.length, current.length) : 0
-    while (overlap && previous && !previous.lines.slice(-overlap).every((line, i) => line === current[i]))
-      overlap--
-    const nextCursor = digest(JSON.stringify([terminalId, current])).toString('base64url')
-    cursors.set(nextCursor, { terminalId, lines: current })
-    if (cursors.size > 128) cursors.delete(cursors.keys().next().value!)
+    const overlap = previous?.terminalId === terminalId ? tailOverlap(previous.lines, current) : 0
+    const snapshot = JSON.stringify([terminalId, current])
+    const nextCursor = digest(snapshot).toString('base64url')
+    const bytes = Buffer.byteLength(snapshot)
+    if (bytes <= cursorBudget && !cursors.has(nextCursor)) {
+      cursors.set(nextCursor, { terminalId, lines: current, bytes })
+      cursorBytes += bytes
+      while (cursorBytes > cursorBudget || cursors.size > cursorLimit) {
+        const [oldest, entry] = cursors.entries().next().value!
+        cursors.delete(oldest)
+        cursorBytes -= entry.bytes
+      }
+    }
     return { lines: current.slice(overlap), nextCursor }
   }
   async function call(toolName: string, input: unknown) {
@@ -534,7 +598,17 @@ export async function operations(orca: OrcaWorkerApi, cli = runCli) {
           a.taskSummary,
         ]),
       ).toString('hex')
-      return replay(a, requestHash) ?? serialize(() => dispatch(a, requestHash))
+      const previous = replay(a, requestHash)
+      if (previous) return previous
+      if (queuedDispatches >= dispatchQueueLimit) throw new ToolError('Dispatch queue full')
+      queuedDispatches++
+      return serialize(async () => {
+        try {
+          return await dispatch(a, requestHash)
+        } finally {
+          queuedDispatches--
+        }
+      })
     }
     const { terminalId } = a
     try {
@@ -549,11 +623,19 @@ export async function operations(orca: OrcaWorkerApi, cli = runCli) {
           a.text,
           ...(a.enter === false ? [] : ['--enter']),
         ])
-      else if (a.mode === 'close')
-        await host
-          .call('terminal.close', { terminalId })
-          .catch(() => command(['terminal', 'close', '--terminal', terminalId]))
-      else await command(['terminal', 'send', '--terminal', terminalId, '--interrupt'])
+      else if (a.mode === 'close') {
+        try {
+          await host.call('terminal.close', { terminalId })
+        } catch (error) {
+          if (
+            !object(error) ||
+            error.code !== 'action_failed' ||
+            error.message !== 'terminal.close closes only terminals of the focused workspace or ones this plugin opened'
+          )
+            throw error
+          await command(['terminal', 'close', '--terminal', terminalId])
+        }
+      } else await command(['terminal', 'send', '--terminal', terminalId, '--interrupt'])
       return { ok: true }
     } catch (error) {
       const tracked = sessionWhere((s) => s.terminalId === terminalId)

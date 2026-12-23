@@ -1,8 +1,8 @@
 import { execFileSync } from 'node:child_process'
-import { test, afterEach, mockHost, mountWorker, type TestWorker } from 'orca/testing'
+import { test, afterEach, hostError, mockHost, mountWorker, type TestWorker } from 'orca/testing'
 import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
 import assert from 'node:assert/strict'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -28,9 +28,9 @@ const dispatch = {
   clientRequestId: 'one',
   taskSummary: 'review',
 }
-function fixture(port = 8787) {
+function fixture(port = 0) {
   return mockHost({
-    settings: { port, allowedHosts: '["bridge.ts.net"]', webhookUrl: 'https://example.invalid/hook' },
+    settings: { port, allowedHosts: '["bridge.example.invalid"]', webhookUrl: 'https://example.invalid/hook' },
     secrets: { mcpBearerToken: 'secret', webhookBearerToken: 'out' },
     results: {
       'statusBar.update': { ok: true },
@@ -118,10 +118,19 @@ test('loopback server enforces Host, Bearer and body limit, serves stateless MCP
     authorization = 'Bearer secret',
     method = 'POST',
     path = '/mcp',
+    extra: Record<string, string | string[]> = {},
+    contentType: string | null = 'application/json',
   ) {
     return new Promise<{ code: number | undefined; body: string }>((resolve, reject) => {
       const req = request(
-        { host: '127.0.0.1', port, headers: { Host: hostname, Authorization: authorization }, method, path },
+        {
+          host: '127.0.0.1', port, method, path,
+          headers: {
+            Host: hostname, Authorization: authorization,
+            ...(contentType === null ? {} : { 'Content-Type': contentType }),
+            ...extra,
+          },
+        },
         (res) => {
           let body = ''
           res.on('data', (c) => (body += c))
@@ -132,6 +141,26 @@ test('loopback server enforces Host, Bearer and body limit, serves stateless MCP
       req.end(body)
     })
   }
+  const post = (headers: Record<string, string | string[]>, type?: string | null) =>
+    send('{}', undefined, undefined, 'POST', '/mcp', headers, type)
+  const settingsBefore = host.callsOf('settings.get').length
+  for (const type of [null, 'text/plain', 'application/jsonp'])
+    assert.equal((await post({}, type)).code, 415)
+  for (const version of ['', '2099-01-01', ['2025-03-26', '2025-03-26']])
+    assert.equal((await post({ 'MCP-Protocol-Version': version })).code, 400)
+  assert.equal((await post({ Origin: 'null' })).code, 403)
+  assert.equal(host.callsOf('settings.get').length, settingsBefore)
+  const local = 'http://localhost:' + port
+  for (const Origin of [
+    'https://untrusted.invalid', 'http://localhost:1', 'https://bridge.example.invalid:8443',
+    local + '/path', 'file://localhost:' + port, 'http://user@localhost:' + port, [local, local],
+  ])
+    assert.equal((await post({ Origin })).code, 403)
+  assert.equal(host.callsOf('secrets.get').length, 0)
+  for (const Origin of [local, 'http://127.0.0.1:' + port, 'https://bridge.example.invalid'])
+    assert.equal((await post({ Origin }, 'Application/JSON; charset=utf-8')).code, 200)
+  for (const version of ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'])
+    assert.equal((await post({ 'MCP-Protocol-Version': version })).code, 200)
   assert.equal((await send('{}', 'evil')).code, 403)
   assert.equal((await send('{}', undefined, 'Bearer wrong')).code, 401)
   assert.equal((await send('{}'.padEnd(65536))).code, 200)
@@ -139,7 +168,7 @@ test('loopback server enforces Host, Bearer and body limit, serves stateless MCP
   assert.equal((await send('', undefined, '', 'GET')).code, 405)
   assert.deepEqual(await send('', undefined, '', 'GET', '/health'), { code: 200, body: '{"ok":true}' })
   const rpc = async (method: string, params = {}) => {
-    const response = await send(JSON.stringify({ jsonrpc: '2.0', id: 3, method, params }), 'bridge.ts.net')
+    const response = await send(JSON.stringify({ jsonrpc: '2.0', id: 3, method, params }), 'bridge.example.invalid')
     assert.equal(response.code, 200)
     const data = JSON.parse(response.body)
     assert.equal(data.id, 3)
@@ -191,6 +220,36 @@ test('ANSI-free cursors handle overlap and rollover, enforce line limit', async 
   assert.deepEqual((await read(next.nextCursor)).lines, [])
   host.respond('terminal.read', { lines: ['four'], truncated: false })
   assert.deepEqual((await read(next.nextCursor)).lines, ['four'])
+  host.respond('terminal.read', { lines: ['a', 'b', 'a', 'b', 'a'], truncated: false })
+  const repeated = await read()
+  host.respond('terminal.read', { lines: ['a', 'b', 'a', 'c'], truncated: false })
+  assert.deepEqual((await read(repeated.nextCursor)).lines, ['c'])
+})
+
+test('cursor cache evicts by byte budget', async () => {
+  const { api, host } = await mount()
+  const ops = await operations(api)
+  const read = async (cursor?: string) =>
+    (await ops.call('orca_read', { terminalId: 't1', ...(cursor ? { cursor } : {}) })) as {
+      lines: string[]
+      nextCursor: string
+    }
+  const lines = Array.from({ length: 400 }, () => 'x'.repeat(400))
+  host.respond('terminal.read', { lines, truncated: false })
+  const first = await read()
+  assert.deepEqual((await read(first.nextCursor)).lines, [])
+  host.respond('terminal.read', { lines: ['y'.repeat(512 * 1024)], truncated: false })
+  const oversized = await read()
+  assert.equal((await read(oversized.nextCursor)).lines.length, 1)
+  host.respond('terminal.read', { lines, truncated: false })
+  assert.deepEqual((await read(first.nextCursor)).lines, [])
+  for (let i = 0; i < 4; i++) {
+    host.respond('terminal.read', { lines: lines.map((line) => String(i) + line), truncated: false })
+    await read()
+  }
+  host.respond('terminal.read', { lines, truncated: false })
+  const after = await read(first.nextCursor)
+  assert.equal(after.lines.length, 400)
 })
 test('CLI launch, multiline send, interrupt, close fallback and stale hints', async () => {
   const { api, host } = await mount()
@@ -213,8 +272,17 @@ test('CLI launch, multiline send, interrupt, close fallback and stale hints', as
   assert.ok(calls[0]?.includes('--model'))
   assert.deepEqual(calls[1], ['terminal', 'send', '--terminal', 't1', '--text', 'one\ntwo', '--enter'])
   assert.deepEqual(calls[2], ['terminal', 'send', '--terminal', 't1', '--interrupt'])
+  const refusal = 'terminal.close closes only terminals of the focused workspace or ones this plugin opened'
+  for (const failure of [
+    new Error(), hostError('timeout', refusal), hostError('action_failed', 'completion unknown'),
+    hostError('unavailable'), hostError('action_failed', refusal + ' (timeout)'),
+  ]) {
+    host.respond('terminal.close', () => { throw failure })
+    await assert.rejects(ops.call('orca_stop', { terminalId, mode: 'close' }))
+    assert.equal(calls.length, 3)
+  }
   host.respond('terminal.close', () => {
-    throw new Error()
+    throw hostError('action_failed', refusal)
   })
   await ops.call('orca_stop', { terminalId, mode: 'close' })
   assert.deepEqual(calls[3], ['terminal', 'close', '--terminal', 't1'])
@@ -449,7 +517,7 @@ test('deactivation lets a launch finish writing its receipt and HTTP response', 
   await flush()
   const response = fetch('http://127.0.0.1:' + port + '/mcp', {
     method: 'POST',
-    headers: { Connection: 'close', Authorization: 'Bearer ' + host.data().secrets.mcpBearerToken },
+    headers: { 'Content-Type': 'application/json', Connection: 'close', Authorization: 'Bearer ' + host.data().secrets.mcpBearerToken },
     body: JSON.stringify({
       jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'orca_dispatch', arguments: dispatch },
     }),
@@ -475,6 +543,7 @@ test('deactivation closes stalled HTTP requests at the drain deadline', async ()
     await new Promise<void>((resolve, reject) => socket.once('connect', resolve).once('error', reject))
     socket.write([
       'POST /mcp HTTP/1.1', 'Host: 127.0.0.1:' + port, 'Expect: 100-continue',
+      'Content-Type: application/json',
       'Authorization: Bearer ' + host.data().secrets.mcpBearerToken, 'Content-Length: 10', '', '',
     ].join('\r\n'))
     const interim = await new Promise<Buffer>((resolve) => socket.once('data', resolve))
@@ -538,6 +607,7 @@ test('activation imports trimmed secrets and removes the file before serving MCP
       webhookBearerToken: '  ',
     }),
   )
+  chmodSync(path, 0o600)
   const port = await freePort()
   const host = fixture(port)
   const probes: string[] = []
@@ -576,33 +646,36 @@ test('activation imports trimmed secrets and removes the file before serving MCP
   await flush()
   const response = await fetch('http://127.0.0.1:' + port + '/mcp', {
     method: 'POST',
-    headers: { Authorization: 'Bearer inbound-private' },
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer inbound-private' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
   })
   assert.equal(response.status, 200)
   await response.text()
 })
 
-test('bootstrap prefers the canonical key and ignores non-strings and blanks', async () => {
+test('bootstrap prefers the canonical key and rejects invalid token fields', async () => {
   const { api, host } = await mount()
   const { home, path } = sandboxHome()
   await bootstrap(api, home)
   assert.deepEqual(worker!.logs, [])
   writeFileSync(path, JSON.stringify({ mcpBearerToken: '  ', webhookBearerToken: 123, webhookSecret: false }))
+  chmodSync(path, 0o600)
   await bootstrap(api, home)
   assert.ok(existsSync(path))
   assert.deepEqual(host.callsOf('secrets.set'), [])
   writeFileSync(path, JSON.stringify({ webhookBearerToken: ' primary ', webhookSecret: 'other' }))
+  chmodSync(path, 0o600)
   await bootstrap(api, home)
   assert.equal(existsSync(path), false)
   assert.deepEqual(host.data().secrets, { mcpBearerToken: 'secret', webhookBearerToken: 'primary' })
-  assert.deepEqual(worker!.logs, ['Imported webhookBearerToken'])
+  assert.deepEqual(worker!.logs, ['Secret bootstrap failed', 'Imported webhookBearerToken'])
 })
 
 test('bootstrap rejects symlinks without importing or removing them', async () => {
   const { api, host } = await mount()
   const { home, path } = sandboxHome()
   writeFileSync(path + '.target', '{"mcpBearerToken":"private-value"}')
+  chmodSync(path + '.target', 0o600)
   symlinkSync(path + '.target', path)
   await bootstrap(api, home)
   assert.ok(existsSync(path))
@@ -614,6 +687,7 @@ test('malformed JSON and storage errors keep the file and never log input or err
   const { api, host } = await mount()
   const { home, path } = sandboxHome()
   writeFileSync(path, 'private-value invalid JSON')
+  chmodSync(path, 0o600)
   await bootstrap(api, home)
   assert.ok(existsSync(path))
   assert.deepEqual(host.callsOf('secrets.set'), [])
@@ -621,9 +695,64 @@ test('malformed JSON and storage errors keep the file and never log input or err
     throw new Error('private-value')
   })
   writeFileSync(path, '{"mcpBearerToken":"private-value"}')
+  chmodSync(path, 0o600)
   await bootstrap(api, home)
   assert.ok(existsSync(path))
   assert.deepEqual(worker!.logs, ['Secret bootstrap failed', 'Secret bootstrap failed'])
+})
+
+test('bootstrap rejects exposed, oversized or mixed credentials before any write', async () => {
+  const { api, host } = await mount()
+  const { home, path } = sandboxHome()
+  const valid = JSON.stringify({ mcpBearerToken: 'placeholder' })
+  for (const [mode, content] of [
+    [0o640, valid], [0o604, valid], [0o600, valid.padEnd(16 * 1024 + 1)],
+    [0o600, JSON.stringify({ mcpBearerToken: 'placeholder', webhookBearerToken: 42 })],
+    [0o600, JSON.stringify({ mcpBearerToken: ' ', webhookSecret: 'placeholder' })],
+    [0o600, '[]'],
+  ] as const) {
+    writeFileSync(path, content)
+    chmodSync(path, mode)
+    await bootstrap(api, home)
+    assert.ok(existsSync(path))
+    assert.deepEqual(host.callsOf('secrets.set'), [])
+  }
+})
+
+test('bootstrap rejects a private file owned by a different user', async () => {
+  const { api, host } = await mount()
+  const { home, path } = sandboxHome()
+  writeFileSync(path, JSON.stringify({ mcpBearerToken: 'placeholder' }))
+  chmodSync(path, 0o600)
+  const getuid = process.getuid
+  if (!getuid) return
+  try {
+    process.getuid = () => getuid() + 1
+    await bootstrap(api, home)
+  } finally {
+    process.getuid = getuid
+  }
+  assert.ok(existsSync(path))
+  assert.deepEqual(host.callsOf('secrets.set'), [])
+})
+
+test('bootstrap reports cleanup separately when the file disappears after import', async () => {
+  const { api, host } = await mount()
+  const { home, path } = sandboxHome()
+  writeFileSync(path, JSON.stringify({ mcpBearerToken: 'placeholder' }).padEnd(16 * 1024))
+  chmodSync(path, 0o600)
+  await bootstrap({
+    ...api,
+    secrets: {
+      ...api.secrets,
+      async set(key, value) {
+        await api.secrets.set(key, value)
+        rmSync(path)
+      },
+    },
+  }, home)
+  assert.equal(host.data().secrets.mcpBearerToken, 'placeholder')
+  assert.deepEqual(worker!.logs, ['Imported mcpBearerToken', 'Secret bootstrap cleanup failed'])
 })
 
 test('413 flushes and closes before declared or chunked uploads finish', async () => {
@@ -644,6 +773,7 @@ test('413 flushes and closes before declared or chunked uploads finish', async (
             'POST /mcp HTTP/1.1',
             'Host: 127.0.0.1:' + port,
             'Authorization: Bearer secret',
+            'Content-Type: application/json',
             framing,
             '',
             '',
@@ -777,11 +907,150 @@ test('dispatch bounds inputs and reserves serialized bytes before launching', as
   )
   await assert.rejects(ops.call('orca_dispatch', { ...dispatch, effort: 'high' }), /requires model/)
   await api.storage.set('trackedSessions', [
-    { ...dispatch, taskSummary: '가'.repeat(62000), terminalId: 'old', workspaceListId: 'listed' },
+    ...Array.from({ length: 270 }, (_, i) => ({
+      clientRequestId: 'old-' + i,
+      taskSummary: 'x'.repeat(512),
+      createdAt: Date.now(),
+      state: 'started' as const,
+      workspaceListId: 'listed',
+      workspaceId: 'listed',
+      terminalId: 'old-' + i,
+      sessionId: null,
+    })),
   ])
   const full = await operations(api)
   await assert.rejects(full.call('orca_dispatch', { ...dispatch, clientRequestId: 'new' }), /storage full/)
   assert.equal(host.callsOf('agent.launch').length, 0)
+})
+
+test('runtime validation rejects blank values and dual workspace selectors', async () => {
+  const { api } = await mount()
+  const ops = await operations(api, async () => assert.fail('Unexpected CLI call'))
+  for (const input of [
+    { ...dispatch, prompt: 'x'.repeat(32769) },
+    { ...dispatch, name: 'x'.repeat(129) },
+    { ...dispatch, clientRequestId: '   ' },
+    { ...dispatch, agent: '\t' },
+    { ...dispatch, prompt: '\n' },
+    { ...dispatch, workspaceId: '  ' },
+    { agent: 'codex', prompt: 'go', clientRequestId: 'two', projectId: '  ' },
+  ]) {
+    await assert.rejects(ops.call('orca_dispatch', input), /Invalid argument/)
+  }
+  await assert.rejects(
+    ops.call('orca_dispatch', { ...dispatch, projectId: 'p', workspaceId: 'listed' }),
+    /only one of projectId or workspaceId/,
+  )
+  await assert.rejects(ops.call('orca_send', { terminalId: 't1', text: 'x'.repeat(32769) }), /Invalid argument/)
+  await assert.rejects(ops.call('orca_send', { terminalId: ' ', text: 'hello' }), /Invalid argument/)
+  await assert.rejects(ops.call('orca_send', { terminalId: 't1', text: '   ' }), /Invalid argument/)
+})
+
+test('valid non-ASCII summaries survive a restart without a second launch', async () => {
+  const { api, host } = await mount()
+  const args = { ...dispatch, taskSummary: '가'.repeat(512) }
+  await (await operations(api)).call('orca_dispatch', args)
+  await (await operations(api)).call('orca_dispatch', args)
+  assert.equal(host.callsOf('agent.launch').length, 1)
+})
+
+test('a full-length identity key still deduplicates after the workspace prefix is added', async () => {
+  const { api } = await mount()
+  const args = { clientRequestId: 'long', projectId: 'p', agent: 'codex', prompt: 'go', model: 'm' }
+  const workspaceListId = 'identity:' + 'x'.repeat(4094)
+  const receipt = { workspaceId: 'raw', workspaceListId, terminalId: 't1', sessionId: null }
+  await api.storage.set('trackedSessions', [
+    { ...receipt, clientRequestId: args.clientRequestId, state: 'started', taskSummary: '', createdAt: 1 },
+  ])
+  const restarted = await operations(api, async () => assert.fail('Duplicate launch'))
+  assert.deepEqual(await restarted.call('orca_dispatch', args), { ...receipt, deduplicated: true })
+})
+
+test('malformed tracked session rows are ignored', async () => {
+  const { api } = await mount()
+  await api.storage.set('trackedSessions', [
+    null,
+    { clientRequestId: 'missing-fields' },
+    { clientRequestId: 'bad-state', state: 'other', taskSummary: '', createdAt: 1 },
+    {
+      clientRequestId: 'valid',
+      taskSummary: '',
+      createdAt: 1,
+      state: 'started',
+      workspaceListId: 'listed',
+      workspaceId: 'listed',
+      terminalId: 't1',
+      sessionId: 's1',
+    },
+  ])
+  const ops = await operations(api)
+  assert.equal(ops.match('listed', 's1')?.clientRequestId, 'valid')
+  await api.storage.set('trackedSessions', { malformed: true })
+  const empty = await operations(api)
+  assert.equal(empty.match('listed', 's1'), undefined)
+})
+
+test('dispatch queue rejects work beyond its bound', async () => {
+  const { api } = await mount()
+  let release!: () => void
+  const wait = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const ops = await operations(api, async () => {
+    await wait
+    return { agentTerminalHandle: 't1' }
+  })
+  const launches = Array.from({ length: 16 }, (_, i) =>
+    ops.call('orca_dispatch', { ...dispatch, clientRequestId: 'queue-' + i, model: 'm' }),
+  )
+  await flush()
+  await assert.rejects(
+    ops.call('orca_dispatch', { ...dispatch, clientRequestId: 'queue-overflow', model: 'm' }),
+    /Dispatch queue full/,
+  )
+  assert.deepEqual(
+    await ops.call('orca_dispatch', { ...dispatch, clientRequestId: 'queue-0', model: 'm' }),
+    { state: 'pending', deduplicated: true },
+  )
+  release()
+  await Promise.all(launches)
+  await ops.call('orca_dispatch', dispatch)
+})
+
+test('listing continues when one workspace cannot be queried', async () => {
+  const { api, host } = await mount()
+  host.respond('workspace.list', {
+    workspaces: [
+      {
+        id: 'listed',
+        project: 'repo',
+        projectId: 'p',
+        name: 'branch',
+        kind: 'worktree',
+        branch: 'main',
+        path: '/repo/main',
+        hostId: 'local',
+      },
+      {
+        id: 'unavailable',
+        project: 'repo',
+        projectId: 'p',
+        name: 'missing',
+        kind: 'worktree',
+        branch: 'other',
+        path: '/repo/missing',
+        hostId: 'local',
+      },
+    ],
+    truncated: false,
+  })
+  host.respond('agents.list', (args: { workspaceId: string }) => {
+    if (args.workspaceId === 'unavailable') throw new Error('workspace unavailable')
+    return { agents: [agent] }
+  })
+  host.respond('terminal.list', () => { throw new Error('terminal list unavailable') })
+  const result = (await (await operations(api)).call('orca_list', {})) as { sessions: { workspaceId: string }[] }
+  assert.deepEqual(result.sessions.map((row) => row.workspaceId), ['listed'])
 })
 
 test('list records completion and pruning retains active and recent sessions', async () => {

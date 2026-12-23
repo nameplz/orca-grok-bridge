@@ -55,7 +55,7 @@ const responseCodes = new Set([
   'selector_not_found',
 ])
 
-function operationToken(value: unknown): value is string {
+export function operationToken(value: unknown): value is string {
   return typeof value === 'string' && value.length === 46 && /^\d{13}-[0-9a-f]{32}$/.test(value)
 }
 
@@ -72,10 +72,12 @@ export class CliError extends ToolError {
 }
 
 export const identifierBytes = 4096
+export function nonBlankString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0
+}
 export function wireString(value: unknown): value is string {
   return (
-    typeof value === 'string' &&
-    value.length > 0 &&
+    nonBlankString(value) &&
     Buffer.byteLength(JSON.stringify(value)) <= identifierBytes &&
     value === value.trim() &&
     !/[\x00-\x1f\x7f-\x9f]/.test(value)
