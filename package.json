@@ -1,0 +1,13 @@
+{
+  "name": "orca-grok-bridge",
+  "private": true,
+  "scripts": {
+    "build": "node node_modules/typescript/bin/tsc --noEmit -p .",
+    "typecheck": "node node_modules/typescript/bin/tsc --noEmit -p .",
+    "test": "orca plugin test . --json"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.19",
+    "typescript": "5.9.3"
+  }
+}
