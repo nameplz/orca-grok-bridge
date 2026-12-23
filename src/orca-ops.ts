@@ -174,28 +174,122 @@ export async function operations(orca: OrcaWorkerApi, cli = runCli) {
     return records.find((s): s is Session => s.state === 'started' && test(s))
   }
   const cursors = new Map<string, { terminalId: string; lines: string[] }>()
-  function match(workspace: string, session?: string | null, terminal?: string | null) {
-    return sessionWhere(
-      (s) =>
-        s.workspaceListId === workspace &&
-        (session && s.sessionId ? s.sessionId === session : !!terminal && terminal === s.terminalId),
+  let statusRevision = 0
+  type Status = { revision: number; done: boolean; sessionId?: string; workspaceListId?: string }
+  const statuses = new Map<string, Status>()
+  let launching: { clientRequestId: string; workspaceId?: string; workspaceListId?: string } | undefined
+  const settled = new Set<() => void>()
+
+  function pending(workspace: string, rawWorkspace: string | null, tracked?: Session) {
+    if (tracked) return launching?.clientRequestId === tracked.clientRequestId
+    return (
+      !!launching &&
+      (!launching.workspaceId ||
+        workspace === launching.workspaceId ||
+        rawWorkspace === launching.workspaceId ||
+        workspace === launching.workspaceListId ||
+        rawWorkspace === launching.workspaceListId)
     )
   }
-  let statusRevision = 0
-  const statuses = new Map<string, { revision: number; done: boolean }>()
-  async function setDone(session: Session, done: boolean, revision = ++statusRevision) {
+  function onSettled(callback: () => void) {
+    settled.add(callback)
+    return () => {
+      settled.delete(callback)
+    }
+  }
+  function identity(record: Session, status = statuses.get(record.clientRequestId)) {
+    const sessionId = record.sessionId ?? status?.sessionId ?? null
+    const workspaceListId =
+      record.workspaceListId === record.workspaceId
+        ? (status?.workspaceListId ?? record.workspaceListId)
+        : record.workspaceListId
+    return sessionId === record.sessionId && workspaceListId === record.workspaceListId
+      ? record
+      : { ...record, sessionId, workspaceListId }
+  }
+  function resolve(
+    workspace: string,
+    session?: string | null,
+    terminal?: string | null,
+    rawWorkspace?: string | null,
+  ) {
+    let exact: Session | undefined
+    let latest: Session | undefined
+    let active: Session | undefined
+    let workspaceListId = workspace
+    const explicitListId = rawWorkspace && rawWorkspace !== workspace
+    for (const record of records) {
+      if (record.state !== 'started') continue
+      const status = statuses.get(record.clientRequestId)
+      const row = identity(record, status)
+      const unlinked = row.workspaceId === row.workspaceListId && row.workspaceId === rawWorkspace
+      if (!unlinked && row.workspaceListId !== workspace && (explicitListId || row.workspaceId !== workspace))
+        continue
+      const candidate = unlinked ? { ...row, workspaceListId: workspace } : row
+      workspaceListId = candidate.workspaceListId
+      if (session && row.sessionId === session && (!exact || row.createdAt >= exact.createdAt))
+        exact = candidate
+      if (!terminal || row.terminalId !== terminal) continue
+      if (!latest || candidate.createdAt >= latest.createdAt) latest = candidate
+      if (!(status?.done ?? !!row.completedAt) && (!active || candidate.createdAt >= active.createdAt))
+        active = candidate
+    }
+    const owner = active ?? latest
+    const tracked = exact ?? (session && owner?.sessionId ? undefined : owner)
+    return { tracked, owner, workspaceListId: tracked?.workspaceListId ?? workspaceListId }
+  }
+  function match(workspace: string, session?: string | null, terminal?: string | null) {
+    return resolve(workspace, session, terminal).tracked
+  }
+  function observe(
+    session: Session,
+    done: boolean,
+    sessionId: string | null | undefined,
+    workspaceListId: string | undefined,
+    revision: number,
+  ) {
     const id = session.clientRequestId
     const previous = statuses.get(id)
     if (previous && previous.revision > revision) return
-    statuses.set(id, { revision, done })
+    const known = session.sessionId ?? previous?.sessionId
+    if (known && wireString(sessionId) && known !== sessionId) return
+    const status = {
+      revision,
+      done,
+      sessionId: known ?? (wireString(sessionId) ? sessionId : undefined),
+      workspaceListId:
+        previous?.workspaceListId ??
+        (wireString(workspaceListId) && workspaceListId !== session.workspaceId
+          ? workspaceListId
+          : undefined),
+    }
+    statuses.set(id, status)
+    return status
+  }
+  function updatedSession(record: Session, status?: Status) {
+    const identified = identity(record, status)
+    if (!status || !!record.completedAt === status.done) return identified
+    const updated = { ...identified }
+    if (status.done) updated.completedAt = Date.now()
+    else delete updated.completedAt
+    return updated
+  }
+  async function setDone(
+    session: Session,
+    done: boolean,
+    sessionId?: string | null,
+    workspaceListId?: string,
+    revision = ++statusRevision,
+  ) {
+    const status = observe(session, done, sessionId, workspaceListId, revision)
+    if (!status) return
+    const id = session.clientRequestId
     return serialize(async () => {
-      if (statuses.get(id)?.revision !== revision) return
+      if (statuses.get(id) !== status) return
       const record = sessionWhere((s) => s.clientRequestId === id)
-      if (!record || !!record.completedAt === done) return
-      const updated = { ...record }
-      if (done) updated.completedAt = Date.now()
-      else delete updated.completedAt
-      await replace(updated)
+      if (!record) return
+      const updated = updatedSession(record, status)
+      if (updated !== record) await replace(updated)
     })
   }
   async function command(args: string[]) {
@@ -231,8 +325,10 @@ export async function operations(orca: OrcaWorkerApi, cli = runCli) {
         const tracked = match(w.id, a.sessionId, a.terminalId)
         if (tracked) {
           const done = a.state === 'done'
-          const update = setDone(tracked, done, revision).catch(() => orca.log('Session update failed'))
-          if (!!tracked.completedAt !== done) await update
+          const update = setDone(tracked, done, a.sessionId, undefined, revision).catch(() =>
+            orca.log('Session update failed'),
+          )
+          if (!!tracked.completedAt !== done || (!tracked.sessionId && wireString(a.sessionId))) await update
         }
         if (activeOnly && a.state === 'done') continue
         const terminalId =
@@ -332,9 +428,25 @@ export async function operations(orca: OrcaWorkerApi, cli = runCli) {
       for (const id of statuses.keys()) if (!kept.has(id)) statuses.delete(id)
     }
     const existing = workspaceId && sessionWhere((s) => s.workspaceId === workspaceId)
+    const launchArgs = existing ? { ...a, workspaceId: identity(existing).workspaceListId } : a
+    launching = { clientRequestId, workspaceId, workspaceListId: launchArgs.workspaceId }
+    try {
+      return await startDispatch(launchArgs, pending, workspaceId)
+    } finally {
+      launching = undefined
+      for (const callback of settled) {
+        try {
+          callback()
+        } catch {
+          orca.log('Dispatch settlement listener failed')
+        }
+      }
+    }
+  }
+  async function startDispatch(a: DispatchArgs, pending: Entry, workspaceId?: string) {
     let started
     try {
-      started = await launch(existing ? { ...a, workspaceId: existing.workspaceListId } : a)
+      started = await launch(a)
       if (!wireString(started.workspaceId) || !wireString(started.terminalId))
         throw new ToolError('Incomplete launch receipt')
     } catch (error) {
@@ -364,15 +476,14 @@ export async function operations(orca: OrcaWorkerApi, cli = runCli) {
       const listed = result?.workspaces.find((w) => w.path === started.path)?.id
       if (wireString(listed)) workspaceListId = listed
     }
+    const revision = ++statusRevision
     const agents = await host.call('agents.list', { workspaceId: workspaceListId }).catch(() => null)
     const resolved = agents?.agents.find((a) => a.terminalId === session.terminalId)
-    const enriched = {
-      ...session,
-      workspaceListId,
-      sessionId: wireString(resolved?.sessionId) ? resolved.sessionId : null,
-      ...(resolved?.state === 'done' ? { completedAt: Date.now() } : {}),
-    }
-    if (!resolved && workspaceListId === session.workspaceListId) return receipt(session, false)
+    if (resolved) observe(session, resolved.state === 'done', resolved.sessionId, workspaceListId, revision)
+    const resolvedWorkspace =
+      workspaceListId === session.workspaceListId ? session : { ...session, workspaceListId }
+    const enriched = updatedSession(resolvedWorkspace, statuses.get(session.clientRequestId))
+    if (enriched === session) return receipt(session, false)
     return replace(enriched).then(
       () => receipt(enriched, false),
       () => receipt(session, false),
@@ -443,6 +554,6 @@ export async function operations(orca: OrcaWorkerApi, cli = runCli) {
       throw error
     }
   }
-  return { call, match, setDone }
+  return { call, match, resolve, setDone, pending, onSettled }
 }
 export type Operations = Awaited<ReturnType<typeof operations>>

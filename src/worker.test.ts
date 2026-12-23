@@ -8,9 +8,9 @@ import { join } from 'node:path'
 import { bootstrap } from './bootstrap'
 import { createServer, request } from 'node:http'
 import activate, { deactivate } from './worker'
-import { operations } from './orca-ops'
+import { operations, type Operations } from './orca-ops'
 import { normalized, subscribe } from './webhook'
-import { runCli, ToolError } from './util'
+import { object, runCli, ToolError } from './util'
 
 const agent = {
   terminalId: 't1',
@@ -244,10 +244,7 @@ test('state and outcome mapping', () => {
     assert.equal(normalized({ ...event, state }), 'needs_input')
   assert.equal(normalized({ ...event, state: 'working' }), undefined)
 })
-test('dispatched filter, debounce, event dedup and best-effort tail', async () => {
-  const { api, host } = await mount()
-  const ops = await operations(api)
-  await ops.call('orca_dispatch', dispatch)
+function webhooks(api: OrcaWorkerApi, ops: Operations) {
   const timers = new Map<number, () => void>()
   let serial = 0
   const posts: RequestInit[] = []
@@ -274,6 +271,14 @@ test('dispatched filter, debounce, event dedup and best-effort tail', async () =
     timers.clear()
     await flush()
   }
+  return { emit, tick, timers, posts, dispose }
+}
+
+test('dispatched filter, debounce, event dedup and best-effort tail', async () => {
+  const { api, host } = await mount()
+  const ops = await operations(api)
+  await ops.call('orca_dispatch', dispatch)
+  const { emit, tick, timers, posts, dispose } = webhooks(api, ops)
   try {
     await emit({ sessionId: 'other' })
     await emit({ workspaceListId: 'other' })
@@ -307,6 +312,9 @@ test('dispatched filter, debounce, event dedup and best-effort tail', async () =
     assert.equal(JSON.parse(String(posts[1]?.body)).tail, '')
     await api.settings.set('notifyMode', 'all')
     await emit({ sessionId: 'other' })
+    await tick()
+    assert.equal(posts.length, 2)
+    await emit({ sessionId: 'other', terminalId: 'untracked' })
     await tick()
     assert.equal(posts.length, 3)
   } finally {
@@ -673,7 +681,7 @@ test('list records completion and pruning retains active and recent sessions', a
   const restarted = await operations(api)
   assert.equal(restarted.match('listed', null, 'old'), undefined)
   assert.ok(restarted.match('listed', null, 'running'))
-  assert.ok(restarted.match('listed', null, 't1')?.completedAt)
+  assert.ok(restarted.match('listed', 's1')?.completedAt)
 })
 
 test('a refused pending write prevents launch and a lost receipt write blocks retries', async () => {
@@ -746,4 +754,332 @@ test('queued completion cannot override a later working list during another laun
   release()
   await Promise.all([launching, older, newer])
   assert.equal(ops.match('listed', 's1')?.completedAt, undefined)
+})
+
+test('a late provider ID survives restart and excludes a second session on the terminal', async () => {
+  const { api, host } = await mount()
+  host.respond('agents.list', { agents: [] })
+  const ops = await operations(api)
+  await ops.call('orca_dispatch', dispatch)
+  const { emit, tick, posts, dispose } = webhooks(api, ops)
+  try {
+    await emit({ sessionId: 'one' })
+    await tick()
+    await emit({ sessionId: 'two' })
+    await tick()
+    assert.equal(posts.length, 1)
+    assert.equal(host.callsOf('terminal.read').length, 1)
+    const restarted = await operations(api)
+    assert.equal(restarted.match('listed', 'one')?.sessionId, 'one')
+    assert.equal(restarted.match('listed', 'two', 't1'), undefined)
+  } finally {
+    dispose()
+  }
+})
+
+test('working cancels waiting across a provider ID upgrade', async () => {
+  const { api, host } = await mount()
+  host.respond('agents.list', { agents: [] })
+  const ops = await operations(api)
+  await ops.call('orca_dispatch', dispatch)
+  const { emit, tick, posts, dispose } = webhooks(api, ops)
+  try {
+    await emit({ state: 'waiting', sessionId: undefined })
+    await emit({ state: 'working' })
+    await tick()
+    assert.equal(posts.length, 0)
+    assert.equal(ops.match('listed', 's1')?.terminalId, 't1')
+    await emit({ state: 'waiting' })
+    await emit({ sessionId: 'reused', state: 'working' })
+    await tick()
+    assert.equal(posts.length, 0)
+  } finally {
+    dispose()
+  }
+})
+
+test('exact provider matches precede recent active terminal matches across workspace aliases', async () => {
+  const { api } = await mount()
+  const row = { workspaceId: 'raw', workspaceListId: 'listed', terminalId: 't1', taskSummary: '' }
+  await api.storage.set('trackedSessions', [
+    { ...row, clientRequestId: 'old', createdAt: 1, sessionId: null },
+    { ...row, clientRequestId: 'active', createdAt: 2, sessionId: 'current' },
+    { ...row, clientRequestId: 'done', createdAt: 3, completedAt: 4, sessionId: 'past' },
+  ])
+  const ops = await operations(api)
+  for (const workspace of ['raw', 'listed']) {
+    assert.equal(ops.match(workspace, 'past', 't1')?.clientRequestId, 'done')
+    assert.equal(ops.match(workspace, null, 't1')?.clientRequestId, 'active')
+    assert.equal(ops.match(workspace, 'other', 't1'), undefined)
+  }
+})
+
+test('pending launches replay only recent matching events within the buffer limit', async () => {
+  const { api, host } = await mount()
+  host.respond('agents.list', { agents: [] })
+  let release!: () => void
+  const wait = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const ops = await operations(api, async () => {
+    await wait
+    return { agentTerminalHandle: 't1' }
+  })
+  const { emit, tick, posts, dispose } = webhooks(api, ops)
+  try {
+    const launch = ops.call('orca_dispatch', { ...dispatch, model: 'm' })
+    await flush()
+    await emit({ sessionId: 'evicted' })
+    for (let i = 0; i < 64; i++) await emit({ terminalId: 'other' + i })
+    await emit({ sessionId: 'kept' })
+    await tick()
+    assert.equal(host.callsOf('terminal.read').length, 0)
+    release()
+    await launch
+    await tick()
+    assert.equal(posts.length, 1)
+    assert.equal(JSON.parse(String(posts[0]?.body)).sessionId, 'kept')
+    assert.equal(host.callsOf('terminal.read').length, 1)
+  } finally {
+    release()
+    dispose()
+  }
+})
+
+test('HTTP and connection failures allow replay, timeouts and successes suppress duplicates', async () => {
+  const { api } = await mount()
+  const ops = await operations(api)
+  await ops.call('orca_dispatch', dispatch)
+  const { emit, tick, dispose } = webhooks(api, ops)
+  const attempts: string[] = []
+  const failures = [401, 429, 500, 503]
+  globalThis.fetch = async (_, init) => {
+    attempts.push(JSON.parse(String(init?.body)).eventId)
+    assert.equal(init?.redirect, 'error')
+    const status = failures.shift()
+    if (status) return new Response(null, { status })
+    if (attempts.length === 5) throw new TypeError('private DNS error')
+    if (attempts.length === 7) throw new DOMException('private timeout', 'TimeoutError')
+    return new Response(null, { status: 204 })
+  }
+  try {
+    for (let i = 0; i < 7; i++) {
+      await emit()
+      await tick()
+    }
+    assert.equal(attempts.length, 6)
+    assert.equal(new Set(attempts).size, 1)
+    for (let i = 0; i < 2; i++) {
+      await emit({ state: 'waiting' })
+      await tick()
+    }
+    assert.equal(attempts.length, 7)
+    assert.ok(worker!.logs.some((line) => line.includes('503')))
+    assert.ok(worker!.logs.some((line) => /timeout|uncertain/i.test(line)))
+    assert.ok(worker!.logs.every((line) => !line.includes('private')))
+  } finally {
+    dispose()
+  }
+  const next = webhooks(api, await operations(api))
+  try {
+    await next.emit({ state: 'waiting' })
+    await next.tick()
+    assert.equal(next.posts.length, 0)
+  } finally {
+    next.dispose()
+  }
+})
+
+test('identical excerpts deliver on new transitions and stay deduplicated after reload', async () => {
+  const { api } = await mount()
+  const ops = await operations(api)
+  await ops.call('orca_dispatch', dispatch)
+  const { emit, tick, posts, dispose } = webhooks(api, ops)
+  try {
+    await emit({ state: 'waiting' })
+    await tick()
+    await emit({ state: 'working' })
+    await emit({ state: 'waiting' })
+    await tick()
+    assert.equal(posts.length, 2)
+    assert.notEqual(JSON.parse(String(posts[0]?.body)).eventId, JSON.parse(String(posts[1]?.body)).eventId)
+  } finally {
+    dispose()
+  }
+  const next = webhooks(api, await operations(api))
+  try {
+    await next.emit({ state: 'waiting' })
+    await next.tick()
+    assert.equal(next.posts.length, 0)
+    await next.emit({ state: 'working' })
+    await flush()
+  } finally {
+    next.dispose()
+  }
+  const resumed = webhooks(api, await operations(api))
+  try {
+    await resumed.emit({ state: 'waiting' })
+    await resumed.tick()
+    assert.equal(resumed.posts.length, 1)
+  } finally {
+    resumed.dispose()
+  }
+})
+
+test('the persisted delivery history is bounded and distinguishes panes without IDs', async () => {
+  const { api } = await mount()
+  await api.settings.set('notifyMode', 'all')
+  const { emit, tick, posts, dispose } = webhooks(api, await operations(api))
+  try {
+    for (let i = 0; i < 140; i++) {
+      await emit({ sessionId: undefined, terminalId: undefined, paneKey: String(i) })
+      await tick()
+    }
+    assert.equal(posts.length, 140)
+    const recent = await api.storage.get('webhookDeliveries')
+    assert.ok(object(recent) && Array.isArray(recent.history) && recent.history.length === 128)
+  } finally {
+    dispose()
+  }
+})
+
+test('invalid, insecure and credential-bearing destinations never receive terminal data', async () => {
+  const { api, host } = await mount()
+  const ops = await operations(api)
+  await ops.call('orca_dispatch', dispatch)
+  const { emit, tick, dispose } = webhooks(api, ops)
+  let calls = 0
+  globalThis.fetch = async () => {
+    calls++
+    return new Response()
+  }
+  try {
+    for (const url of ['http://example.invalid', 'https://user:pass@example.invalid', 'bad']) {
+      await api.settings.set('webhookUrl', url)
+      await emit()
+      await tick()
+    }
+    assert.equal(calls, 0)
+    assert.equal(host.callsOf('terminal.read').length, 0)
+  } finally {
+    dispose()
+  }
+})
+
+test('a working event during enrichment supersedes an earlier buffered wait', async () => {
+  const { api, host } = await mount()
+  let launch!: () => void
+  const wait = new Promise<void>((resolve) => {
+    launch = resolve
+  })
+  const ops = await operations(api, async () => {
+    await wait
+    return { agentTerminalHandle: 't1' }
+  })
+  const { emit, tick, posts, dispose } = webhooks(api, ops)
+  let finish!: () => void
+  const listing = new Promise<void>((resolve) => {
+    finish = resolve
+  })
+  host.respond('agents.list', async () => {
+    await listing
+    return { agents: [agent] }
+  })
+  try {
+    const dispatched = ops.call('orca_dispatch', { ...dispatch, model: 'm' })
+    await flush()
+    await emit({ state: 'waiting' })
+    launch()
+    await flush()
+    assert.ok(ops.match('listed', null, 't1'))
+    const working = emit({ state: 'working' })
+    await flush()
+    finish()
+    await Promise.all([working, dispatched])
+    await tick()
+    assert.equal(posts.length, 0)
+  } finally {
+    dispose()
+  }
+})
+
+test('a duplicate cannot start a second POST while the first is in flight', async () => {
+  const { api } = await mount()
+  const ops = await operations(api)
+  await ops.call('orca_dispatch', dispatch)
+  const { emit, tick, dispose } = webhooks(api, ops)
+  let calls = 0
+  let release!: () => void
+  const wait = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  globalThis.fetch = async () => {
+    calls++
+    await wait
+    return new Response()
+  }
+  try {
+    await emit()
+    await tick()
+    await emit()
+    await tick()
+    assert.equal(calls, 1)
+  } finally {
+    release()
+    await flush()
+    dispose()
+  }
+})
+
+test('a provider match cannot authorize the tail of a different terminal', async () => {
+  const { api, host } = await mount()
+  const ops = await operations(api)
+  await ops.call('orca_dispatch', dispatch)
+  const { emit, tick, dispose } = webhooks(api, ops)
+  try {
+    await emit({ terminalId: 'foreign' })
+    await tick()
+    assert.equal(host.callsOf('terminal.read').length, 0)
+  } finally {
+    dispose()
+  }
+})
+
+test('raw launches learn the list alias and deduplicate timestamped transitions across aliases', async () => {
+  const { api, host } = await mount()
+  host.respond('agents.list', { agents: [] })
+  const ops = await operations(api)
+  await ops.call('orca_dispatch', { ...dispatch, workspaceId: 'raw' })
+  const { emit, tick, posts, dispose } = webhooks(api, ops)
+  try {
+    for (const time of [1, 2, 1]) {
+      await emit({
+        workspaceListId: time === 2 ? undefined : 'listed',
+        mainAgent: { state: 'done', stateStartedAt: time },
+      })
+      if (time === 1) await tick()
+    }
+    assert.equal(posts.length, 2)
+    assert.ok(posts.every((post) => JSON.parse(String(post.body)).workspaceListId === 'listed'))
+    const restarted = await operations(api)
+    assert.equal(restarted.match('raw', 's1')?.workspaceListId, 'listed')
+    assert.equal(restarted.match('listed', 's1')?.workspaceId, 'raw')
+  } finally {
+    dispose()
+  }
+})
+
+test('all mode cancels a pane wait when terminal and provider IDs arrive', async () => {
+  const { api, host } = await mount()
+  await api.settings.set('notifyMode', 'all')
+  const { emit, tick, posts, dispose } = webhooks(api, await operations(api))
+  try {
+    await emit({ state: 'waiting', terminalId: undefined, sessionId: undefined })
+    await emit({ state: 'working' })
+    await tick()
+    assert.equal(posts.length, 0)
+    assert.equal(host.callsOf('terminal.read').length, 0)
+  } finally {
+    dispose()
+  }
 })
