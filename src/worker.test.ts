@@ -10,7 +10,7 @@ import { createServer, request } from 'node:http'
 import activate, { deactivate } from './worker'
 import { operations } from './orca-ops'
 import { normalized, subscribe } from './webhook'
-import { ToolError } from './util'
+import { runCli, ToolError } from './util'
 
 const agent = {
   terminalId: 't1',
@@ -197,7 +197,11 @@ test('CLI launch, multiline send, interrupt, close fallback and stale hints', as
   const ops = await operations(api, async (_, args) => {
     calls.push(args)
     if (args.includes('stale')) throw new Error()
-    return { outcome: { handle: 't1' } }
+    return {
+      worktreeId: 'listed',
+      outcome: { kind: 'terminal', handle: 't1' },
+      prompt: { outcome: 'handed-to-terminal' },
+    }
   })
   await ops.call('orca_dispatch', { ...dispatch, model: 'model', effort: 'high' })
   const terminalId = 't1'
@@ -312,6 +316,7 @@ test('dispatched filter, debounce, event dedup and best-effort tail', async () =
 
 test('CLI worktree dispatch joins the list identity before a provider session exists', async () => {
   const { host, api } = await mount()
+  const operationId = '1735689600000-' + 'b'.repeat(32)
   host.respond('agents.list', { agents: [] })
   const ops = await operations(api, async (_, args) => {
     assert.deepEqual(args.slice(0, 8), [
@@ -324,10 +329,19 @@ test('CLI worktree dispatch joins the list identity before a provider session ex
       '--setup',
       'skip',
     ])
-    return { worktree: { id: 'raw', identity: { key: 'key' } }, launch: { outcome: { handle: 't2' } } }
+    return {
+      worktree: { id: 'raw', identity: { key: 'key' } },
+      launch: {
+        operationId,
+        worktreeId: 'raw',
+        outcome: { kind: 'terminal', handle: 't2' },
+        prompt: { outcome: 'handed-to-terminal' },
+      },
+    }
   })
   const result = await ops.call('orca_dispatch', {
     clientRequestId: 'create',
+    effort: 'high',
     model: 'model',
     agent: 'codex',
     prompt: 'go',
@@ -341,6 +355,7 @@ test('CLI worktree dispatch joins the list identity before a provider session ex
     sessionId: null,
     deduplicated: false,
   })
+  assert.ok(JSON.stringify(await api.storage.get('trackedSessions')).includes(operationId))
   assert.equal(ops.match('identity:key', 'late', 't2')?.clientRequestId, 'create')
   assert.equal(ops.match('identity:key', 'late', 'unrelated'), undefined)
 })
@@ -521,4 +536,214 @@ test('lost acknowledgment survives restart without a second launch', async () =>
   await assert.rejects(run)
   await assert.rejects(run)
   assert.equal(launches, 1)
+})
+
+test('pending is durable during launch and the handle is durable before enrichment', async () => {
+  const { api, host } = await mount()
+  const args = { ...dispatch, model: 'm' }
+  let release!: () => void
+  const wait = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const ops = await operations(api, async () => {
+    await wait
+    return { agentTerminalHandle: 't1', worktree: { id: 'listed' } }
+  })
+  const launched = ops.call('orca_dispatch', args)
+  await flush()
+  const pending = { state: 'pending', deduplicated: true }
+  assert.deepEqual(await ops.call('orca_dispatch', args), pending)
+  assert.deepEqual(await (await operations(api)).call('orca_dispatch', args), pending)
+  await assert.rejects(ops.call('orca_dispatch', { ...args, prompt: 'changed' }), /different arguments/)
+  let snapshot: unknown
+  host.respond('agents.list', async () => {
+    snapshot = await (await operations(api)).call('orca_dispatch', args)
+    return { agents: [agent] }
+  })
+  release()
+  const result = await launched
+  assert.deepEqual(snapshot, { ...result, deduplicated: true, sessionId: null })
+  await assert.rejects(
+    (await operations(api)).call('orca_dispatch', { ...args, model: 'other' }),
+    /different arguments/,
+  )
+})
+
+test('only a proven prelaunch failure permits another attempt', async () => {
+  const { api } = await mount()
+  const args = { ...dispatch, model: 'm' }
+  const ops = await operations(api, (_, args) => runCli(join(sandboxHome().home, 'absent'), args))
+  await assert.rejects(ops.call('orca_dispatch', args))
+  const retry = await operations(api, async () => ({ agentTerminalHandle: 't1', worktree: { id: 'listed' } }))
+  assert.equal(((await retry.call('orca_dispatch', args)) as { terminalId: string }).terminalId, 't1')
+})
+
+test('CLI recovery metadata stays private even when Orca calls replay safe', async () => {
+  const { api } = await mount()
+  const operationId = '1735689600000-' + 'a'.repeat(32)
+  const bin = join(sandboxHome().home, 'fake-orca')
+  const data = {
+    operationId,
+    retrySafe: true,
+    launchRequest: 'private',
+    recoveryCommand: 'private',
+    stage: 'private',
+  }
+  const error = { code: 'agent_session_operation_unknown', message: 'private', data }
+  writeFileSync(
+    bin,
+    `#!/bin/sh\necho '${JSON.stringify({ ok: false, error })}'\necho private >&2\nexit 1\n`,
+    { mode: 0o700 },
+  )
+  const ops = await operations(api, (_, args) => runCli(bin, args))
+  const args = { ...dispatch, prompt: 'private', model: 'm' }
+  await assert.rejects(ops.call('orca_dispatch', args), (e) => {
+    assert.ok(e instanceof ToolError)
+    assert.equal(e.diagnostics?.code, error.code)
+    assert.equal(e.diagnostics?.retrySafe, false)
+    assert.doesNotMatch(JSON.stringify([e.message, e.diagnostics]), /private|1735689600000/)
+    return true
+  })
+  const stored = JSON.stringify(await api.storage.get('trackedSessions'))
+  assert.ok(stored.includes(operationId))
+  assert.ok(!stored.includes('private'))
+  await assert.rejects((await operations(api)).call('orca_dispatch', args), /unknown/)
+})
+
+test('incomplete or contradictory receipts never create tracked sessions', async () => {
+  const { api } = await mount()
+  const launch = {
+    worktreeId: 'raw',
+    outcome: { kind: 'terminal', handle: 't2' },
+    prompt: { outcome: 'handed-to-terminal' },
+  }
+  for (const [i, invalid] of [
+    {},
+    { ...launch, outcome: { kind: 'chat', handle: 't2' } },
+    { ...launch, outcome: { kind: 'terminal', handle: '' } },
+    { ...launch, prompt: { outcome: 'failed' } },
+    { ...launch, operationId: 42 },
+    { ...launch, worktreeId: 'conflict' },
+  ].entries()) {
+    const ops = await operations(api, async () => ({ worktree: { id: 'raw' }, launch: invalid }))
+    const args = { clientRequestId: String(i), projectId: 'p', model: 'm', agent: 'codex', prompt: 'go' }
+    await assert.rejects(ops.call('orca_dispatch', args))
+    await assert.rejects(ops.call('orca_dispatch', args), /unknown/)
+    assert.equal(ops.match('raw', null, 't2'), undefined)
+  }
+})
+
+test('dispatch bounds inputs and reserves serialized bytes before launching', async () => {
+  const { api, host } = await mount()
+  const ops = await operations(api)
+  for (const invalid of [{ clientRequestId: 'a'.repeat(129) }, { taskSummary: 'a'.repeat(513) }])
+    await assert.rejects(ops.call('orca_dispatch', { ...dispatch, ...invalid }), /Invalid argument/)
+  await assert.rejects(
+    ops.call('orca_dispatch', { ...dispatch, workspaceId: '가'.repeat(1400) }),
+    /Invalid workspaceId/,
+  )
+  await assert.rejects(ops.call('orca_dispatch', { ...dispatch, effort: 'high' }), /requires model/)
+  await api.storage.set('trackedSessions', [
+    { ...dispatch, taskSummary: '가'.repeat(62000), terminalId: 'old', workspaceListId: 'listed' },
+  ])
+  const full = await operations(api)
+  await assert.rejects(full.call('orca_dispatch', { ...dispatch, clientRequestId: 'new' }), /storage full/)
+  assert.equal(host.callsOf('agent.launch').length, 0)
+})
+
+test('list records completion and pruning retains active and recent sessions', async () => {
+  const { api, host } = await mount()
+  const old = {
+    workspaceId: 'listed',
+    workspaceListId: 'listed',
+    createdAt: 1,
+    taskSummary: '',
+    sessionId: null,
+  }
+  await api.storage.set('trackedSessions', [
+    { ...old, clientRequestId: 'expired', terminalId: 'old', completedAt: 2 },
+    { ...old, clientRequestId: 'active', terminalId: 'running' },
+    { ...old, clientRequestId: 'recent', terminalId: 't1' },
+  ])
+  const ops = await operations(api)
+  host.respond('agents.list', { agents: [{ ...agent, state: 'done' }] })
+  await ops.call('orca_list', { activeOnly: true })
+  assert.ok(ops.match('listed', null, 't1')?.completedAt)
+  await ops.call('orca_dispatch', dispatch)
+  const restarted = await operations(api)
+  assert.equal(restarted.match('listed', null, 'old'), undefined)
+  assert.ok(restarted.match('listed', null, 'running'))
+  assert.ok(restarted.match('listed', null, 't1')?.completedAt)
+})
+
+test('a refused pending write prevents launch and a lost receipt write blocks retries', async () => {
+  const { api, host } = await mount()
+  let writes = 0
+  const unreliable = {
+    ...api,
+    storage: {
+      ...api.storage,
+      async set(key: string, value: Parameters<typeof api.storage.set>[1]) {
+        if (++writes !== 2) throw new Error('unavailable')
+        await api.storage.set(key, value)
+      },
+    },
+  }
+  const ops = await operations(unreliable)
+  await assert.rejects(ops.call('orca_dispatch', dispatch))
+  assert.equal(host.callsOf('agent.launch').length, 0)
+  await assert.rejects(ops.call('orca_dispatch', dispatch))
+  const restarted = await operations(api)
+  assert.deepEqual(await restarted.call('orca_dispatch', dispatch), { state: 'pending', deduplicated: true })
+  assert.equal(host.callsOf('agent.launch').length, 1)
+})
+
+test('a delayed done listing cannot overwrite a newer working event', async () => {
+  const { api, host } = await mount()
+  const ops = await operations(api)
+  await ops.call('orca_dispatch', dispatch)
+  const dispose = subscribe(api, ops)
+  try {
+    host.respond('agents.list', { agents: [{ ...agent, state: 'done' }] })
+    let release!: () => void
+    const wait = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    host.respond('terminal.list', async () => {
+      await wait
+      return { terminals: [], truncated: false }
+    })
+    const listing = ops.call('orca_list', {})
+    await flush()
+    const emitted = worker!.emit('agent.status.changed', { ...event, state: 'working' })
+    await flush()
+    release()
+    await emitted
+    await listing
+    assert.equal(ops.match('listed', 's1')?.completedAt, undefined)
+  } finally {
+    dispose()
+  }
+})
+
+test('queued completion cannot override a later working list during another launch', async () => {
+  const { api, host } = await mount()
+  let release!: () => void
+  const wait = new Promise<void>((resolve) => { release = resolve })
+  const ops = await operations(api, async () => {
+    await wait
+    return { agentTerminalHandle: 't2' }
+  })
+  await ops.call('orca_dispatch', dispatch)
+  const launching = ops.call('orca_dispatch', { ...dispatch, model: 'm', clientRequestId: 'two' })
+  await flush()
+  host.respond('agents.list', { agents: [{ ...agent, state: 'done' }] })
+  const older = ops.call('orca_list', {})
+  await flush()
+  host.respond('agents.list', { agents: [agent] })
+  const newer = ops.call('orca_list', {})
+  await flush()
+  release()
+  await Promise.all([launching, older, newer])
+  assert.equal(ops.match('listed', 's1')?.completedAt, undefined)
 })

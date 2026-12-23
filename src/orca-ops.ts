@@ -1,5 +1,16 @@
 import type { OrcaWorkerApi } from 'orca/worker'
-import { digest, object, runCli, strip, ToolError } from './util'
+import {
+  type LaunchReceipt,
+  identifierBytes,
+  wireString,
+  CliError,
+  digest,
+  object,
+  parseLaunch,
+  runCli,
+  strip,
+  ToolError,
+} from './util'
 
 const string = { type: 'string', minLength: 1 },
   bool = { type: 'boolean' }
@@ -8,7 +19,14 @@ function tool(
   description: string,
   properties: Record<
     string,
-    { type: string; enum?: string[]; maximum?: number; minimum?: number; default?: unknown }
+    {
+      type: string
+      enum?: string[]
+      maximum?: number
+      minimum?: number
+      maxLength?: number
+      default?: unknown
+    }
   >,
   required: string[] = [],
 ) {
@@ -24,7 +42,7 @@ export const tools = [
     'orca_dispatch',
     'Launch in workspaceId or create a worktree in projectId. Reuse clientRequestId on retry.',
     {
-      clientRequestId: string,
+      clientRequestId: { ...string, maxLength: 128 },
       agent: string,
       prompt: string,
       projectId: string,
@@ -33,7 +51,7 @@ export const tools = [
       baseBranch: string,
       model: string,
       effort: string,
-      taskSummary: string,
+      taskSummary: { ...string, maxLength: 512 },
     },
     ['clientRequestId', 'agent', 'prompt'],
   ),
@@ -93,37 +111,101 @@ function validate(name: string, input: unknown): Request {
         ? !Number.isInteger(value) || Number(value) < 1
         : typeof value !== rule.type) ||
       (typeof value === 'string' &&
-        (!value || value.includes('\0') || (rule.enum && !rule.enum.includes(value))))
+        (!value ||
+          value.length > (rule.maxLength ?? Infinity) ||
+          value.includes('\0') ||
+          (rule.enum && !rule.enum.includes(value))))
     )
       throw new ToolError('Invalid argument: ' + key)
   }
   return { name, args: input } as Request
 }
 
-type Session = {
+type DispatchRecord = {
+  clientRequestId: string
+  requestHash?: string
+  taskSummary: string
+  createdAt: number
+  completedAt?: number
+  operationId?: string
+}
+type Session = DispatchRecord & {
+  state: 'started'
   workspaceListId: string
   workspaceId: string
   terminalId: string | null
   sessionId: string | null
-  taskSummary: string
-  clientRequestId: string
-  createdAt: number
 }
+type Entry = Session | (DispatchRecord & { state: 'pending' | 'unknown' | 'failed' })
+const retention = 30 * 24 * 60 * 60 * 1000
+const budget = 192 * 1024
+
+function receipt({ workspaceId, workspaceListId, terminalId, sessionId }: Session, deduplicated: boolean) {
+  return { workspaceId, workspaceListId, terminalId, sessionId, deduplicated }
+}
+
 export async function operations(orca: OrcaWorkerApi, cli = runCli) {
   const host = orca.host
   const stored = await orca.storage.get('trackedSessions')
   if (stored !== null && !Array.isArray(stored)) throw new Error('Invalid trackedSessions')
-  const sessions = (stored ?? []) as Session[]
+  let records = (stored ?? []).map((row) => {
+    if (!object(row) || typeof row.clientRequestId !== 'string') throw new Error('Invalid dispatch')
+    return { state: 'started', ...row } as Entry
+  })
+  let queue = Promise.resolve()
+  function serialize<T>(job: () => Promise<T>) {
+    const result = queue.then(job)
+    queue = result.then(
+      () => {},
+      () => {},
+    )
+    return result
+  }
+  async function save(next: Entry[], reserve = 0) {
+    if (Buffer.byteLength(JSON.stringify(next)) + reserve > budget)
+      throw new ToolError('Dispatch storage full')
+    await orca.storage.set('trackedSessions', next)
+    records = next
+  }
+  function replace(entry: Entry) {
+    return save(records.map((r) => (r.clientRequestId === entry.clientRequestId ? entry : r)))
+  }
+  function sessionWhere(test: (s: Session) => boolean) {
+    return records.find((s): s is Session => s.state === 'started' && test(s))
+  }
   const cursors = new Map<string, { terminalId: string; lines: string[] }>()
   function match(workspace: string, session?: string | null, terminal?: string | null) {
-    return sessions.find(
+    return sessionWhere(
       (s) =>
         s.workspaceListId === workspace &&
         (session && s.sessionId ? s.sessionId === session : !!terminal && terminal === s.terminalId),
     )
   }
+  let statusRevision = 0
+  const statuses = new Map<string, { revision: number; done: boolean }>()
+  async function setDone(session: Session, done: boolean, revision = ++statusRevision) {
+    const id = session.clientRequestId
+    const previous = statuses.get(id)
+    if (previous && previous.revision > revision) return
+    statuses.set(id, { revision, done })
+    return serialize(async () => {
+      if (statuses.get(id)?.revision !== revision) return
+      const record = sessionWhere((s) => s.clientRequestId === id)
+      if (!record || !!record.completedAt === done) return
+      const updated = { ...record }
+      if (done) updated.completedAt = Date.now()
+      else delete updated.completedAt
+      await replace(updated)
+    })
+  }
   async function command(args: string[]) {
-    const bin = await orca.settings.get('orcaBin')
+    const bin = await orca.settings.get('orcaBin').catch(() => {
+      throw new CliError('Cannot read Orca CLI settings', {
+        code: 'settings_unavailable',
+        stage: 'spawn',
+        retrySafe: true,
+      })
+    })
     return cli(typeof bin === 'string' && bin ? bin : 'orca', args)
   }
   async function list({ repo, activeOnly }: ListArgs) {
@@ -140,13 +222,19 @@ export async function operations(orca: OrcaWorkerApi, cli = runCli) {
       const name = project?.name ?? w.project ?? w.name
       if (repo && name !== repo && w.projectId !== repo) continue
       const workspaceId = w.id
+      const revision = ++statusRevision
       const [{ agents }, { terminals }] = await Promise.all([
         host.call('agents.list', { workspaceId }),
         host.call('terminal.list', { workspaceId }),
       ])
       for (const a of agents) {
-        if (activeOnly && a.state === 'done') continue
         const tracked = match(w.id, a.sessionId, a.terminalId)
+        if (tracked) {
+          const done = a.state === 'done'
+          const update = setDone(tracked, done, revision).catch(() => orca.log('Session update failed'))
+          if (!!tracked.completedAt !== done) await update
+        }
+        if (activeOnly && a.state === 'done') continue
         const terminalId =
           terminals.find((t) => t.id === (a.terminalId ?? tracked?.terminalId))?.id ?? a.terminalId
         rows.push({
@@ -165,13 +253,12 @@ export async function operations(orca: OrcaWorkerApi, cli = runCli) {
     }
     return { repos, sessions: rows }
   }
-  async function launch(a: DispatchArgs) {
+  async function launch(a: DispatchArgs): Promise<LaunchReceipt> {
     const { workspaceId, projectId, agent, prompt, name, baseBranch, model, effort } = a
-    if (!workspaceId && !projectId) throw new ToolError('Provide projectId or workspaceId')
     if (!model && !effort) {
       if (workspaceId)
         return { workspaceId, ...(await host.call('agent.launch', { workspaceId, agent, prompt })) }
-      return host.call('workspace.create', {
+      const result = await host.call('workspace.create', {
         projectId: projectId!,
         ...(name ? { name } : {}),
         ...(baseBranch ? { baseBranch } : {}),
@@ -179,6 +266,8 @@ export async function operations(orca: OrcaWorkerApi, cli = runCli) {
         prompt,
         setup: 'skip',
       })
+      if (!result.terminalId) throw new ToolError('Incomplete launch receipt')
+      return { workspaceId: result.workspaceId, terminalId: result.terminalId }
     }
     const args = workspaceId
       ? [
@@ -190,8 +279,8 @@ export async function operations(orca: OrcaWorkerApi, cli = runCli) {
       : [
           'worktree',
           'create',
-          '--project',
-          projectId!,
+          '--repo',
+          'id:' + projectId!,
           '--name',
           name ?? 'grok-' + digest(a.clientRequestId).toString('hex').slice(0, 10),
           '--setup',
@@ -201,58 +290,94 @@ export async function operations(orca: OrcaWorkerApi, cli = runCli) {
     args.push('--agent', agent, '--surface', 'terminal', '--prompt', prompt)
     if (model) args.push('--model', model)
     if (effort) args.push('--effort', effort)
-    const r = await command(args)
-    const id = workspaceId ?? r.worktree?.id ?? r.launch?.worktreeId ?? r.workspaceId
-    if (!id) throw new ToolError('Missing workspace in launch result')
-    return {
-      workspaceId: id,
-      identity: r.worktree?.identity?.key,
-      path: r.worktree?.path,
-      terminalId: r.launch?.outcome?.handle ?? r.outcome?.handle ?? r.agentTerminalHandle ?? r.terminalId,
-    }
+    return parseLaunch(await command(args), workspaceId)
   }
-  let unsaved = false
-  async function dispatch(a: DispatchArgs) {
-    const { clientRequestId } = a
-    let record = sessions.find((s) => s.clientRequestId === clientRequestId)
-    const deduplicated = !!record
-    if (!record) {
-      const existing = a.workspaceId && sessions.find((s) => s.workspaceId === a.workspaceId)
-      const started = await launch(existing ? { ...a, workspaceId: existing.workspaceListId } : a)
-      const workspaceId = a.workspaceId ?? started.workspaceId
-      let workspaceListId = started.workspaceId
-      if ('identity' in started && started.identity) {
-        workspaceListId = 'identity:' + started.identity
-      } else if ('path' in started && started.path) {
-        const result = await host.call('workspace.list').catch(() => null)
-        workspaceListId = result?.workspaces.find((w) => w.path === started.path)?.id ?? workspaceId
-      }
-      const terminalId = started.terminalId ?? null
-      const agents = terminalId
-        ? await host.call('agents.list', { workspaceId: workspaceListId }).catch(() => null)
-        : null
-      const sessionId = agents?.agents.find((a) => a.terminalId === terminalId)?.sessionId ?? null
-      record = {
-        workspaceListId,
-        workspaceId,
-        terminalId,
-        sessionId,
-        clientRequestId,
-        taskSummary: a.taskSummary ?? '',
-        createdAt: Date.now(),
-      }
-      sessions.push(record)
-      unsaved = true
-    }
-    if (unsaved) {
-      await orca.storage.set('trackedSessions', sessions)
-      unsaved = false
-    }
-    const { workspaceId, workspaceListId, terminalId, sessionId } = record
-    return { workspaceId, workspaceListId, terminalId, sessionId, deduplicated }
+  function replay(a: DispatchArgs, requestHash: string) {
+    const prior = records.find((r) => r.clientRequestId === a.clientRequestId)
+    if (prior?.requestHash && prior.requestHash !== requestHash)
+      throw new ToolError('clientRequestId already used with different arguments')
+    if (prior?.state === 'started') return receipt(prior, true)
+    if (prior?.state === 'pending') return { state: 'pending', deduplicated: true }
+    if (prior && prior.state !== 'failed')
+      throw new ToolError('Launch outcome unknown. Inspect orca_list before proceeding.')
   }
-  // Serialize the read/launch/write sequence, including simultaneous retries.
-  let queue = Promise.resolve()
+  async function dispatch(a: DispatchArgs, requestHash: string) {
+    const { clientRequestId, workspaceId, taskSummary } = a
+    const previous = replay(a, requestHash)
+    if (previous) return previous
+
+    if (!workspaceId && !a.projectId) throw new ToolError('Provide projectId or workspaceId')
+
+    if (a.effort && !a.model) throw new ToolError('effort requires model')
+    if (workspaceId && !wireString(workspaceId)) throw new ToolError('Invalid workspaceId')
+    const createdAt = Date.now()
+    const pending: Entry = {
+      clientRequestId,
+      requestHash,
+      createdAt,
+      taskSummary: taskSummary ?? '',
+      state: 'pending',
+    }
+    const retained = records.filter(
+      (r) =>
+        r.clientRequestId !== clientRequestId &&
+        (!r.completedAt ||
+          r.completedAt > createdAt - retention ||
+          statuses.get(r.clientRequestId)?.done === false),
+    )
+    const previousCount = records.length
+    await save([...retained, pending], 4 * identifierBytes)
+    if (retained.length < previousCount) {
+      const kept = new Set(retained.map((r) => r.clientRequestId))
+      for (const id of statuses.keys()) if (!kept.has(id)) statuses.delete(id)
+    }
+    const existing = workspaceId && sessionWhere((s) => s.workspaceId === workspaceId)
+    let started
+    try {
+      started = await launch(existing ? { ...a, workspaceId: existing.workspaceListId } : a)
+      if (!wireString(started.workspaceId) || !wireString(started.terminalId))
+        throw new ToolError('Incomplete launch receipt')
+    } catch (error) {
+      const failed = error instanceof CliError && error.retrySafe
+      await replace({
+        ...pending,
+        state: failed ? 'failed' : 'unknown',
+        ...(failed ? { completedAt: Date.now() } : {}),
+        ...(error instanceof CliError && error.operationId ? { operationId: error.operationId } : {}),
+      })
+      if (error instanceof CliError) throw error
+      throw new ToolError('Launch outcome unknown. Inspect orca_list before proceeding.')
+    }
+    const session: Session = {
+      ...pending,
+      state: 'started',
+      workspaceId: workspaceId ?? started.workspaceId,
+      workspaceListId: started.identity ? 'identity:' + started.identity : started.workspaceId,
+      terminalId: started.terminalId,
+      sessionId: null,
+      ...(started.operationId ? { operationId: started.operationId } : {}),
+    }
+    await replace(session)
+    let workspaceListId = session.workspaceListId
+    if (started.path && !started.identity) {
+      const result = await host.call('workspace.list').catch(() => null)
+      const listed = result?.workspaces.find((w) => w.path === started.path)?.id
+      if (wireString(listed)) workspaceListId = listed
+    }
+    const agents = await host.call('agents.list', { workspaceId: workspaceListId }).catch(() => null)
+    const resolved = agents?.agents.find((a) => a.terminalId === session.terminalId)
+    const enriched = {
+      ...session,
+      workspaceListId,
+      sessionId: wireString(resolved?.sessionId) ? resolved.sessionId : null,
+      ...(resolved?.state === 'done' ? { completedAt: Date.now() } : {}),
+    }
+    if (!resolved && workspaceListId === session.workspaceListId) return receipt(session, false)
+    return replace(enriched).then(
+      () => receipt(enriched, false),
+      () => receipt(session, false),
+    )
+  }
   async function read({ terminalId, cursor, maxLines = 80 }: ReadArgs) {
     const { lines } = await host.call('terminal.read', { terminalId, maxLines: Math.min(400, maxLines) })
     const current = lines.map(strip)
@@ -269,12 +394,20 @@ export async function operations(orca: OrcaWorkerApi, cli = runCli) {
     const { name, args: a } = validate(toolName, input)
     if (name === 'orca_list') return list(a)
     if (name === 'orca_dispatch') {
-      const job = queue.then(() => dispatch(a))
-      queue = job.then(
-        () => {},
-        () => {},
-      )
-      return job
+      const requestHash = digest(
+        JSON.stringify([
+          a.agent,
+          a.prompt,
+          a.workspaceId,
+          a.projectId,
+          a.name,
+          a.baseBranch,
+          a.model,
+          a.effort,
+          a.taskSummary,
+        ]),
+      ).toString('hex')
+      return replay(a, requestHash) ?? serialize(() => dispatch(a, requestHash))
     }
     const { terminalId } = a
     try {
@@ -296,7 +429,7 @@ export async function operations(orca: OrcaWorkerApi, cli = runCli) {
       else await command(['terminal', 'send', '--terminal', terminalId, '--interrupt'])
       return { ok: true }
     } catch (error) {
-      const tracked = sessions.find((s) => s.terminalId === terminalId)
+      const tracked = sessionWhere((s) => s.terminalId === terminalId)
       if (tracked) {
         const result = await host
           .call('terminal.list', { workspaceId: tracked.workspaceListId })
@@ -310,6 +443,6 @@ export async function operations(orca: OrcaWorkerApi, cli = runCli) {
       throw error
     }
   }
-  return { call, match }
+  return { call, match, setDone }
 }
 export type Operations = Awaited<ReturnType<typeof operations>>

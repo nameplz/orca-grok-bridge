@@ -42,7 +42,7 @@ async function rpc(message: unknown, ops: Operations) {
       } catch (e) {
         const info =
           e instanceof ToolError
-            ? { error: e.message, liveTerminalIds: e.liveTerminalIds }
+            ? { error: e.message, liveTerminalIds: e.liveTerminalIds, ...e.diagnostics }
             : { error: 'Orca operation failed' }
         return { ...base, result: { isError: true, content: [{ type: 'text', text: JSON.stringify(info) }] } }
       }
