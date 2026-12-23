@@ -1,7 +1,8 @@
+import { execFileSync } from 'node:child_process'
 import { test, afterEach, mockHost, mountWorker, type TestWorker } from 'orca/testing'
 import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -368,39 +369,163 @@ test('CLI worktree dispatch joins the list identity before a provider session ex
   assert.equal(ops.match('identity:key', 'late', 'unrelated'), undefined)
 })
 
-test('reload retries a busy port and releases it on deactivate', async () => {
-  const socket = createServer()
-  await new Promise<void>((resolve) => socket.listen(0, '127.0.0.1', resolve))
-  const address = socket.address()
-  assert.ok(address && typeof address === 'object')
-  const host = fixture(address.port)
-  let retry: (() => void) | undefined
+for (const exhaust of [false, true]) {
+  test(exhaust ? 'status restarts a failed listener' : 'reload recovers after prolonged contention', async () => {
+    const socket = createServer()
+    await new Promise<void>((resolve) => socket.listen(0, '127.0.0.1', resolve))
+    const address = socket.address()
+    assert.ok(address && typeof address === 'object')
+    const { port } = address
+    const host = fixture(port)
+    const timers: Array<{ run: () => void; ms: number }> = []
+    let elapsed = 0
+    try {
+      Object.assign(globalThis, {
+        setTimeout(run: () => void, ms: number) {
+          return timers.push({ run, ms })
+        },
+      })
+      worker = await mountWorker({ default: activateTestWorker, deactivate }, { host })
+      await flush()
+      while (timers.length && (exhaust || elapsed < 2000)) {
+        assert.deepEqual(await worker.command('status'), { state: 'retrying', port, lastError: 'EADDRINUSE' })
+        assert.equal(timers.length, 1)
+        const timer = timers.shift()!
+        elapsed += timer.ms
+        assert.ok(elapsed <= 35000)
+        timer.run()
+        await flush()
+      }
+    } finally {
+      globalThis.setTimeout = original.setTimeout
+      await new Promise<void>((resolve) => socket.close(() => resolve()))
+    }
+    if (exhaust) {
+      assert.ok(elapsed >= 25000)
+      assert.deepEqual(await worker.command('status'), { state: 'error', port, lastError: 'EADDRINUSE' })
+    } else {
+      assert.ok(elapsed >= 2000)
+      timers.shift()!.run()
+    }
+    await flush()
+    assert.deepEqual(await worker.command('status'), { state: 'listening', port, lastError: null })
+    assert.deepEqual(host.callsOf('statusBar.update').at(-1), {
+      id: 'bridge', text: 'Grok Bridge: listening :' + port,
+    })
+    await worker.deactivate()
+    worker = undefined
+    await new Promise<void>((resolve, reject) =>
+      socket.once('error', reject).listen(port, '127.0.0.1', resolve),
+    )
+    socket.close()
+  })
+}
+
+test('deactivation lets a launch finish writing its receipt and HTTP response', async () => {
+  const port = await freePort()
+  const host = fixture(port)
+  let release!: () => void
+  const wait = new Promise<void>((resolve) => { release = resolve })
+  let entered!: () => void
+  const writing = new Promise<void>((resolve) => { entered = resolve })
+  worker = await mountWorker({
+    default(api) {
+      return activateTestWorker({
+        ...api,
+        storage: {
+          ...api.storage,
+          async set(key, value) {
+            if (key === 'trackedSessions' && Array.isArray(value) && object(value[0]) && value[0].terminalId) {
+              entered()
+              await wait
+            }
+            await api.storage.set(key, value)
+          },
+        },
+      })
+    },
+    deactivate,
+  }, { host })
+  await flush()
+  const response = fetch('http://127.0.0.1:' + port + '/mcp', {
+    method: 'POST',
+    headers: { Connection: 'close', Authorization: 'Bearer ' + host.data().secrets.mcpBearerToken },
+    body: JSON.stringify({
+      jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'orca_dispatch', arguments: dispatch },
+    }),
+  })
+  await writing
+  const stopping = worker.deactivate()
+  await flush()
+  release()
+  const { result } = await (await response).json()
+  assert.equal(JSON.parse(result.content[0].text).terminalId, 't1')
+  await stopping
+  worker = undefined
+  assert.equal(host.callsOf('agent.launch').length, 1)
+})
+
+test('deactivation closes stalled HTTP requests at the drain deadline', async () => {
+  const port = await freePort()
+  const host = fixture(port)
+  worker = await mountWorker({ default: activateTestWorker, deactivate }, { host })
+  await flush()
+  const socket = connect(port, '127.0.0.1')
   try {
+    await new Promise<void>((resolve, reject) => socket.once('connect', resolve).once('error', reject))
+    socket.write([
+      'POST /mcp HTTP/1.1', 'Host: 127.0.0.1:' + port, 'Expect: 100-continue',
+      'Authorization: Bearer ' + host.data().secrets.mcpBearerToken, 'Content-Length: 10', '', '',
+    ].join('\r\n'))
+    const interim = await new Promise<Buffer>((resolve) => socket.once('data', resolve))
+    assert.match(interim.toString(), /100 Continue/)
+    const closed = new Promise<void>((resolve) => socket.once('close', () => resolve()))
+    let expire: (() => void) | undefined
     Object.assign(globalThis, {
-      setTimeout(fn: () => void, ms: number) {
-        assert.equal(ms, 100)
-        retry = fn
+      setTimeout(run: () => void, ms: number) {
+        assert.ok(ms > 0 && ms < 2000)
+        expire = run
         return 1
       },
     })
-    worker = await mountWorker({ default: activateTestWorker, deactivate }, { host })
+    const stopping = worker.deactivate()
     await flush()
+    assert.ok(expire)
+    assert.equal(socket.destroyed, false)
+    expire()
+    await stopping
+    worker = undefined
+    await closed
   } finally {
-    globalThis.setTimeout = original.setTimeout
-    await new Promise<void>((resolve) => socket.close(() => resolve()))
+    socket.destroy()
   }
-  assert.ok(retry)
-  retry()
+})
+
+test('shutdown refuses mutations while an accepted launch saves its receipt', async () => {
+  const { api } = await mount()
+  let release!: () => void
+  const wait = new Promise<void>((resolve) => { release = resolve })
+  const ops = await operations(api, async () => {
+    await wait
+    return { agentTerminalHandle: 't1' }
+  })
+  const args = { ...dispatch, model: 'm' }
+  const launch = ops.call('orca_dispatch', args)
   await flush()
-  assert.deepEqual(host.callsOf('statusBar.update'), [
-    { id: 'bridge', text: 'Grok Bridge: :' + address.port },
-  ])
-  await worker.deactivate()
-  worker = undefined
-  await new Promise<void>((resolve, reject) =>
-    socket.once('error', reject).listen(address.port, '127.0.0.1', resolve),
-  )
-  socket.close()
+  let drained = false
+  const drain = ops.drain().then(() => { drained = true })
+  await assert.rejects(ops.call('orca_dispatch', dispatch), /shutting down/)
+  await assert.rejects(ops.call('orca_send', { terminalId: 't1', text: 'go' }), /shutting down/)
+  await assert.rejects(ops.call('orca_stop', { terminalId: 't1' }), /shutting down/)
+  await flush()
+  assert.equal(drained, false)
+  release()
+  await drain
+  const replay = await (await operations(api)).call('orca_dispatch', args)
+  await launch
+  assert.deepEqual(replay, {
+    workspaceListId: 'listed', workspaceId: 'listed', terminalId: 't1', sessionId: 's1', deduplicated: true,
+  })
 })
 
 test('activation imports trimmed secrets and removes the file before serving MCP', async () => {
@@ -1082,4 +1207,24 @@ test('all mode cancels a pane wait when terminal and provider IDs arrive', async
   } finally {
     dispose()
   }
+})
+
+test('stage copies only regular runtime files outside the checkout', () => {
+  const target = join(sandboxHome().home, 'bundle')
+  const stage = (path: string, cwd = process.cwd()) => execFileSync(process.execPath, ['scripts/stage.mjs', path], {
+    cwd, encoding: 'utf8', stdio: 'pipe',
+  }).trim()
+  assert.equal(stage(target), target)
+  assert.deepEqual(readdirSync(target, { recursive: true }).sort(), [
+    'orca-plugin.json', 'package.json', 'src', 'src/bootstrap.ts', 'src/mcp-http.ts',
+    'src/orca-ops.ts', 'src/util.ts', 'src/webhook.ts', 'src/worker.ts',
+  ])
+  assert.throws(() => stage(target))
+  mkdirSync(join(target, 'scripts'))
+  copyFileSync('scripts/stage.mjs', join(target, 'scripts/stage.mjs'))
+  assert.throws(() => stage('src/bundle', target), /outside the source tree/)
+  const file = join(target, 'src/worker.ts')
+  rmSync(file)
+  symlinkSync('util.ts', file)
+  assert.throws(() => stage(target + '-copy', target), /regular file/)
 })

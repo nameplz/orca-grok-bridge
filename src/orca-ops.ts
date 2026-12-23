@@ -152,6 +152,8 @@ export async function operations(orca: OrcaWorkerApi, cli = runCli) {
     if (!object(row) || typeof row.clientRequestId !== 'string') throw new Error('Invalid dispatch')
     return { state: 'started', ...row } as Entry
   })
+  let stopping = false
+  const active = new Set<Promise<unknown>>()
   let queue = Promise.resolve()
   function serialize<T>(job: () => Promise<T>) {
     const result = queue.then(job)
@@ -281,6 +283,7 @@ export async function operations(orca: OrcaWorkerApi, cli = runCli) {
     workspaceListId?: string,
     revision = ++statusRevision,
   ) {
+    if (stopping) return
     const status = observe(session, done, sessionId, workspaceListId, revision)
     if (!status) return
     const id = session.clientRequestId
@@ -502,7 +505,20 @@ export async function operations(orca: OrcaWorkerApi, cli = runCli) {
     return { lines: current.slice(overlap), nextCursor }
   }
   async function call(toolName: string, input: unknown) {
-    const { name, args: a } = validate(toolName, input)
+    if (stopping) throw new ToolError('Bridge is shutting down')
+    const result = execute(validate(toolName, input))
+    active.add(result)
+    try {
+      return await result
+    } finally {
+      active.delete(result)
+    }
+  }
+  async function drain() {
+    stopping = true
+    await Promise.allSettled([queue, ...active])
+  }
+  async function execute({ name, args: a }: Request) {
     if (name === 'orca_list') return list(a)
     if (name === 'orca_dispatch') {
       const requestHash = digest(
@@ -554,6 +570,6 @@ export async function operations(orca: OrcaWorkerApi, cli = runCli) {
       throw error
     }
   }
-  return { call, match, resolve, setDone, pending, onSettled }
+  return { call, drain, match, resolve, setDone, pending, onSettled }
 }
 export type Operations = Awaited<ReturnType<typeof operations>>

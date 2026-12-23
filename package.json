@@ -2,6 +2,7 @@
   "name": "orca-grok-bridge",
   "private": true,
   "scripts": {
+    "stage": "node scripts/stage.mjs",
     "build": "node node_modules/typescript/bin/tsc --noEmit -p .",
     "typecheck": "node node_modules/typescript/bin/tsc --noEmit -p .",
     "test": "orca plugin test . --json"

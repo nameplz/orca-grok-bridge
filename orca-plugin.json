@@ -1,5 +1,5 @@
 {
-  "id": "orca-grok-bridge",
+  "id": "grok-bridge",
   "name": "Grok Bridge",
   "version": "0.1.0",
   "manifestVersion": 2,
@@ -18,8 +18,9 @@
     { "kind": "secrets:own" }
   ],
   "contributes": {
+    "commands": [{ "id": "status", "title": "Grok Bridge: Status" }],
     "events": [{ "on": "agent.status.changed" }],
-    "statusBarItems": [{ "id": "bridge", "text": "Grok Bridge: off" }],
+    "statusBarItems": [{ "id": "bridge", "text": "Grok Bridge: stopped", "command": "status" }],
     "settings": [
       { "key": "port", "title": "Port", "type": "integer", "minimum": 1, "maximum": 65535, "default": 8787 },
       { "key": "allowedHosts", "title": "Allowed hosts", "type": "string", "default": "[]" },
