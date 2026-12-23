@@ -75,6 +75,8 @@ export function subscribe(orca: OrcaWorkerApi, ops: Operations) {
   const subscription = orca.events.on('agent.status.changed', (event) => {
     const workspace = event.workspaceListId ?? event.workspaceId
     if (!workspace) return
+    const tracked = ops.match(workspace, event.sessionId, event.terminalId)
+    if (tracked) ops.setDone(tracked, event.state === 'done').catch(() => orca.log('Session update failed'))
     const key = JSON.stringify([workspace, event.sessionId ?? event.terminalId ?? event.paneKey])
     clearTimeout(pending.get(key))
     pending.delete(key)
