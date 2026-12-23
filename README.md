@@ -37,7 +37,7 @@ Use Orca 1.4.314 or later. If you already run the dev plugin, [migrate it first]
 
 ## Configure the worker
 
-For one-time setup, create a private regular file at `~/.config/orca-grok-bridge/bootstrap-secrets.json` under the Orca worker user’s home directory. Use owner-only permissions (`0600`) and replace the placeholders before activation.
+For one-time setup, create `~/.config/orca-grok-bridge/bootstrap-secrets.json` as a regular file owned by the Orca worker user. Set permissions to `0600`, keep the file within 16 KiB, and replace the placeholders before activation.
 
 ```json
 {"mcpBearerToken":"<inbound token>","webhookBearerToken":"<outbound token>"}
@@ -59,7 +59,11 @@ The worker retries a busy port for about 31 seconds. If Status reports `error`, 
 
 ## Use the tools
 
-The MCP bearer grants terminal read and command access. Use `orca_list` to find IDs. Give `orca_dispatch` a unique `clientRequestId` and either a `projectId` for a new worktree or a `workspaceId` for an existing one.
+Treat the MCP bearer token like a shell credential. Anyone who can reach the bridge with the token can read terminal output, run commands with the terminal user's privileges, and close terminals. Tailnet ACLs limit network access. They cannot restrict which tools a bearer can call.
+
+Keep secrets out of prompts and `taskSummary`. Terminal output and webhook notifications can expose them. Stripping ANSI escape sequences does not redact secrets.
+
+Send `Content-Type: application/json` with each POST to `/mcp`. Use `orca_list` to find IDs. Give `orca_dispatch` a unique `clientRequestId` and either a `projectId` for a new worktree or a `workspaceId` for an existing one.
 
 If a launch times out or stays `pending` or `unknown`, check `orca_list` and `orca_read` first. Retry only with the same `clientRequestId` and arguments. Blindly using a new ID can launch a second agent.
 

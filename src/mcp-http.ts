@@ -3,6 +3,17 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { tools, type Operations } from './orca-ops'
 import { allowed, authorized, object, ToolError } from './util'
 
+const versions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
+
+function parseOrigin(value: string) {
+  if (!/^https?:\/\/[^/?#@\\\s]+$/i.test(value) || value.endsWith(':')) return
+  try {
+    return new URL(value)
+  } catch {
+    return
+  }
+}
+
 async function rpc(message: unknown, ops: Operations) {
   const id = object(message) ? message.id : undefined
   const base = { jsonrpc: '2.0', id: typeof id === 'number' || typeof id === 'string' ? id : null }
@@ -19,7 +30,6 @@ async function rpc(message: unknown, ops: Operations) {
   if (!object(params)) return error(-32602, 'Invalid params')
   switch (message.method) {
     case 'initialize': {
-      const versions = ['2025-11-25', '2025-06-18', '2025-03-26']
       return {
         ...base,
         result: {
@@ -57,17 +67,31 @@ export function httpServer(orca: OrcaWorkerApi, ops: Operations, port: number) {
       res.writeHead(status, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify(value))
     }
-    if (
-      req.headersDistinct.host?.length !== 1 ||
-      !allowed(req.headers.host, port, await orca.settings.get('allowedHosts'))
-    )
-      return reply(403)
-    if (req.url === '/health' && req.method === 'GET') return reply(200, { ok: true })
-    if (req.url !== '/mcp') return reply(404)
-    if (req.method !== 'POST') {
+    const health = req.url === '/health' && req.method === 'GET'
+    if (!health && req.url !== '/mcp') return reply(404)
+    if (!health && req.method !== 'POST') {
       res.setHeader('Allow', 'POST')
       return reply(405)
     }
+    const headers = req.headersDistinct
+    if (!health) {
+      const type = headers['content-type']
+      if (type?.length !== 1 || !/^application\/json\s*(?:;|$)/i.test(type[0]!))
+        return reply(415)
+      const version = headers['mcp-protocol-version']
+      if (version && (version.length !== 1 || !versions.includes(version[0]!))) return reply(400)
+    }
+    if (headers.host?.length !== 1) return reply(403)
+    const origin = headers.origin
+    const source = origin && parseOrigin(origin[0]!)
+    if (origin && (origin.length !== 1 || !source)) return reply(403)
+    const hosts = await orca.settings.get('allowedHosts')
+    if (!allowed(req.headers.host, port, hosts)) return reply(403)
+    if (source && !allowed(source.host, port, hosts)) {
+      const defaultPort = source.protocol === 'https:' ? 443 : 80
+      if (source.port || !allowed(source.hostname + ':' + defaultPort, port, hosts)) return reply(403)
+    }
+    if (health) return reply(200, { ok: true })
     const token = await orca.secrets.get('mcpBearerToken')
     if (req.headersDistinct.authorization?.length !== 1 || !authorized(req.headers.authorization, token))
       return reply(token ? 401 : 503)
