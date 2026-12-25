@@ -9,7 +9,9 @@ import {
   nonBlankString,
   operationToken,
   parseLaunch,
+  resolveSummary,
   runCli,
+  sanitizeSummary,
   strip,
   ToolError,
 } from './util'
@@ -134,6 +136,7 @@ type DispatchRecord = {
   clientRequestId: string
   requestHash?: string
   taskSummary: string
+  initialSummary?: string
   createdAt: number
   completedAt?: number
   operationId?: string
@@ -154,10 +157,20 @@ const cursorBudget = 512 * 1024
 
 function persistedEntry(value: unknown): Entry | undefined {
   if (!object(value)) return
-  const { clientRequestId, taskSummary, createdAt, completedAt, requestHash, operationId, state = 'started' } = value
+  const {
+    clientRequestId,
+    taskSummary,
+    initialSummary,
+    createdAt,
+    completedAt,
+    requestHash,
+    operationId,
+    state = 'started',
+  } = value
   if (
     !nonBlankString(clientRequestId) || clientRequestId.length > 128 || clientRequestId.includes('\0') ||
     typeof taskSummary !== 'string' || taskSummary.length > 512 ||
+    (initialSummary !== undefined && (typeof initialSummary !== 'string' || initialSummary.length > 512)) ||
     typeof createdAt !== 'number' || !Number.isFinite(createdAt) ||
     (completedAt !== undefined && (typeof completedAt !== 'number' || !Number.isFinite(completedAt))) ||
     (requestHash !== undefined && (typeof requestHash !== 'string' || !/^[a-f0-9]{64}$/.test(requestHash))) ||
@@ -165,6 +178,7 @@ function persistedEntry(value: unknown): Entry | undefined {
   )
     return
   const record: DispatchRecord = { clientRequestId, taskSummary, createdAt }
+  if (initialSummary !== undefined) record.initialSummary = initialSummary
   if (completedAt !== undefined) record.completedAt = completedAt
   if (requestHash !== undefined) record.requestHash = requestHash
   if (operationId !== undefined) record.operationId = operationId
@@ -226,6 +240,41 @@ export async function operations(orca: OrcaWorkerApi, cli = runCli) {
   }
   function sessionWhere(test: (s: Session) => boolean) {
     return records.find((s): s is Session => s.state === 'started' && test(s))
+  }
+  function sessionForTerminal(terminalId: string) {
+    let latest: Session | undefined
+    let active: Session | undefined
+    for (const record of records) {
+      if (record.state !== 'started' || record.terminalId !== terminalId) continue
+      const status = statuses.get(record.clientRequestId)
+      if (!latest || record.createdAt >= latest.createdAt) latest = record
+      if (!(status?.done ?? !!record.completedAt) && (!active || record.createdAt >= active.createdAt))
+        active = record
+    }
+    return active ?? latest
+  }
+  async function updateSummary(terminalId: string, summary: string) {
+    await serialize(async () => {
+      const record = sessionForTerminal(terminalId)
+      if (!record || record.taskSummary === summary) return
+      const initialSummary = record.initialSummary ?? (record.taskSummary || undefined)
+      const next: Session = {
+        ...record,
+        taskSummary: summary,
+        ...(initialSummary ? { initialSummary } : {}),
+      }
+      try {
+        await replace(next)
+      } catch {
+        if (next.initialSummary !== record.initialSummary) {
+          try {
+            await replace({ ...record, taskSummary: summary })
+            return
+          } catch {}
+        }
+        orca.log('Session summary update failed')
+      }
+    })
   }
   type Cursor = { terminalId: string; lines: string[]; bytes: number }
   const cursors = new Map<string, Cursor>()
@@ -391,8 +440,13 @@ export async function operations(orca: OrcaWorkerApi, cli = runCli) {
           if (!!tracked.completedAt !== done || (!tracked.sessionId && wireString(a.sessionId))) await update
         }
         if (activeOnly && a.state === 'done') continue
-        const terminalId =
-          terminals.find((t) => t.id === (a.terminalId ?? tracked?.terminalId))?.id ?? a.terminalId
+        const terminal = terminals.find((t) => t.id === (a.terminalId ?? tracked?.terminalId))
+        const terminalId = terminal?.id ?? a.terminalId
+        const { taskSummary, initialSummary } = resolveSummary(
+          tracked,
+          [a.title, terminal?.title],
+          a.task?.title,
+        )
         rows.push({
           workspaceListId: w.id,
           workspaceId: tracked?.workspaceId ?? workspaceId,
@@ -403,7 +457,8 @@ export async function operations(orca: OrcaWorkerApi, cli = runCli) {
           agent: a.agent,
           state: a.state,
           tracked: !!tracked,
-          taskSummary: tracked?.taskSummary || a.task?.title,
+          taskSummary: taskSummary || undefined,
+          ...(initialSummary ? { initialSummary } : {}),
         })
       }
     }
@@ -471,7 +526,7 @@ export async function operations(orca: OrcaWorkerApi, cli = runCli) {
       clientRequestId,
       requestHash,
       createdAt,
-      taskSummary: taskSummary ?? '',
+      taskSummary: taskSummary ?? sanitizeSummary(a.prompt),
       state: 'pending',
     }
     const retained = records.filter(
@@ -613,7 +668,7 @@ export async function operations(orca: OrcaWorkerApi, cli = runCli) {
     const { terminalId } = a
     try {
       if (name === 'orca_read') return await read(a)
-      if (name === 'orca_send')
+      if (name === 'orca_send') {
         await command([
           'terminal',
           'send',
@@ -623,7 +678,11 @@ export async function operations(orca: OrcaWorkerApi, cli = runCli) {
           a.text,
           ...(a.enter === false ? [] : ['--enter']),
         ])
-      else if (a.mode === 'close') {
+        if (a.enter !== false) {
+          const summary = sanitizeSummary(a.text)
+          if (summary) await updateSummary(terminalId, summary)
+        }
+      } else if (a.mode === 'close') {
         try {
           await host.call('terminal.close', { terminalId })
         } catch (error) {

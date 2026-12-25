@@ -1497,3 +1497,158 @@ test('stage copies only regular runtime files outside the checkout', () => {
   symlinkSync('util.ts', file)
   assert.throws(() => stage(target + '-copy', target), /regular file/)
 })
+
+test('orca_send updates tracked taskSummary, preserves initialSummary across restarts, and ignores enter:false', async () => {
+  const { api } = await mount()
+  const ops = await operations(api, async () => ({ ok: true }))
+  await ops.call('orca_dispatch', { ...dispatch, taskSummary: 'Phase 1: Common infra' })
+  const { emit, tick, posts, dispose } = webhooks(api, ops)
+  try {
+    await emit({ mainAgent: { state: 'done', stateStartedAt: 1 } })
+    await tick()
+    const first = JSON.parse(String(posts[0]?.body))
+    assert.equal(first.taskSummary, 'Phase 1: Common infra')
+    assert.equal('initialSummary' in first, false)
+
+    await ops.call('orca_send', { terminalId: 't1', text: 'partial draft', enter: false })
+    await ops.call('orca_send', {
+      terminalId: 't1',
+      text: '\n\n  \x1b[32mPhase 2:\x1b[0m   Matchmaking \t lobby \x07\nSecond line details',
+    })
+    const stored = JSON.stringify(await api.storage.get('trackedSessions'))
+    assert.equal(stored.includes('Second line details'), false)
+
+    const restarted = await operations(api, async () => ({ ok: true }))
+    const listed = (await restarted.call('orca_list', {})) as {
+      sessions: { taskSummary?: string; initialSummary?: string }[]
+    }
+    assert.equal(listed.sessions[0]?.taskSummary, 'Phase 2: Matchmaking lobby')
+    assert.equal(listed.sessions[0]?.initialSummary, 'Phase 1: Common infra')
+
+    await emit({ mainAgent: { state: 'done', stateStartedAt: 2 } })
+    await tick()
+    const second = JSON.parse(String(posts[1]?.body))
+    assert.equal(second.taskSummary, 'Phase 2: Matchmaking lobby')
+    assert.equal(second.initialSummary, 'Phase 1: Common infra')
+
+    await restarted.call('orca_send', { terminalId: 't1', text: 'Phase 3: ' + 'x'.repeat(200) })
+    const afterThird = (await restarted.call('orca_list', {})) as {
+      sessions: { taskSummary?: string; initialSummary?: string }[]
+    }
+    assert.equal(afterThird.sessions[0]?.taskSummary?.length, 120)
+    assert.ok(afterThird.sessions[0]?.taskSummary?.endsWith('…'))
+    assert.equal(afterThird.sessions[0]?.initialSummary, 'Phase 1: Common infra')
+  } finally {
+    dispose()
+  }
+})
+
+test('orca_dispatch derives sanitized taskSummary from prompt when omitted', async () => {
+  const { api } = await mount()
+  const ops = await operations(api)
+  const { taskSummary: _, ...withoutSummary } = dispatch
+  await ops.call('orca_dispatch', {
+    ...withoutSummary,
+    prompt: '\n\x1b[33mFix\x1b[0m  stale   titles\nLong body text',
+  })
+  const stored = JSON.stringify(await api.storage.get('trackedSessions'))
+  assert.equal(stored.includes('Long body text'), false)
+  const listed = (await ops.call('orca_list', {})) as {
+    sessions: { taskSummary?: string; initialSummary?: string }[]
+  }
+  assert.equal(listed.sessions[0]?.taskSummary, 'Fix stale titles')
+  assert.equal(listed.sessions[0]?.initialSummary, undefined)
+  const { emit, tick, posts, dispose } = webhooks(api, ops)
+  try {
+    await emit({ mainAgent: { state: 'done', stateStartedAt: 1 } })
+    await tick()
+    const payload = JSON.parse(String(posts[0]?.body))
+    assert.equal(payload.taskSummary, 'Fix stale titles')
+    assert.equal('initialSummary' in payload, false)
+  } finally {
+    dispose()
+  }
+})
+
+test('webhook and orca_list prefer meaningful Orca titles while ignoring generic or stale titles', async () => {
+  const { api, host } = await mount()
+  const ops = await operations(api, async () => ({ ok: true }))
+  await ops.call('orca_dispatch', { ...dispatch, taskSummary: 'Phase 1' })
+  await ops.call('orca_send', { terminalId: 't1', text: 'Phase 2' })
+  const { emit, tick, posts, dispose } = webhooks(api, ops)
+  try {
+    let ts = 1
+    for (const title of ['✳ Claude Code', 'codex', '~/repo', 'Phase 1']) {
+      await emit({ title, mainAgent: { state: 'done', stateStartedAt: ts++ } })
+      await tick()
+      const payload = JSON.parse(String(posts.at(-1)?.body))
+      assert.equal(payload.taskSummary, 'Phase 2')
+      assert.equal(payload.initialSummary, 'Phase 1')
+    }
+    await emit({ title: '✳ Phase 2: Lobby sync', mainAgent: { state: 'done', stateStartedAt: ts++ } })
+    await tick()
+    const live = JSON.parse(String(posts.at(-1)?.body))
+    assert.equal(live.taskSummary, 'Phase 2: Lobby sync')
+    assert.equal(live.initialSummary, 'Phase 1')
+
+    host.respond('agents.list', { agents: [{ ...agent, title: 'codex' }] })
+    host.respond('terminal.list', { terminals: [{ id: 't1', title: 'Phase 2: Tab rename' }], truncated: false })
+    const renamed = (await ops.call('orca_list', {})) as {
+      sessions: { taskSummary?: string; initialSummary?: string }[]
+    }
+    assert.equal(renamed.sessions[0]?.taskSummary, 'Phase 2: Tab rename')
+    assert.equal(renamed.sessions[0]?.initialSummary, 'Phase 1')
+
+    host.respond('agents.list', { agents: [{ ...agent, title: 'Phase 1' }] })
+    host.respond('terminal.list', { terminals: [{ id: 't1' }], truncated: false })
+    const stale = (await ops.call('orca_list', {})) as {
+      sessions: { taskSummary?: string; initialSummary?: string }[]
+    }
+    assert.equal(stale.sessions[0]?.taskSummary, 'Phase 2')
+
+    await api.settings.set('notifyMode', 'all')
+    await emit({
+      sessionId: 'untracked',
+      terminalId: 't9',
+      title: 'Manual session',
+      mainAgent: { state: 'done', stateStartedAt: ts++ },
+    })
+    await tick()
+    const untracked = JSON.parse(String(posts.at(-1)?.body))
+    assert.equal(untracked.taskSummary, 'Manual session')
+    assert.equal('initialSummary' in untracked, false)
+  } finally {
+    dispose()
+  }
+})
+
+test('orca_send succeeds without exceeding trackedSessions storage budget', async () => {
+  const { api } = await mount()
+  const filler = Array.from({ length: 300 }, (_, i) => ({
+    clientRequestId: 'fill-' + i,
+    state: 'started',
+    workspaceId: 'other',
+    workspaceListId: 'other',
+    terminalId: 'other-' + i,
+    sessionId: null,
+    taskSummary: 'x'.repeat(512),
+    createdAt: 1,
+  }))
+  const target = {
+    clientRequestId: 'target',
+    state: 'started',
+    workspaceId: 'listed',
+    workspaceListId: 'listed',
+    terminalId: 't1',
+    sessionId: 's1',
+    taskSummary: 'a'.repeat(512),
+    createdAt: 2,
+  }
+  while (Buffer.byteLength(JSON.stringify([...filler, target])) > 192 * 1024 - 100) filler.pop()
+  await api.storage.set('trackedSessions', [...filler, target])
+  const ops = await operations(api, async () => ({ ok: true }))
+  assert.deepEqual(await ops.call('orca_send', { terminalId: 't1', text: 'Phase 2: Compact title' }), { ok: true })
+  const saved = (await api.storage.get('trackedSessions')) as { clientRequestId: string; taskSummary: string }[]
+  assert.ok(Buffer.byteLength(JSON.stringify(saved)) <= 192 * 1024)
+  assert.equal(saved.find((r) => r.clientRequestId === 'target')?.taskSummary, 'Phase 2: Compact title')
+})
