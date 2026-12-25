@@ -67,7 +67,7 @@ All tool responses must be compact JSON (no bloated raw dumps).
 1. **`orca_list`**
    - Args: `{ repo?: string, activeOnly?: boolean }`
    - Uses Host API (`project.list`, `workspace.list`, `agents.list`, `terminal.list`).
-   - Returns compact list of repos + sessions with `{ workspaceListId, workspaceId, repo, branch, sessionId, terminalId, agent, state, tracked, taskSummary? }`.
+   - Returns compact list of repos + sessions with `{ workspaceListId, workspaceId, repo, branch, sessionId, terminalId, agent, state, tracked, taskSummary?, initialSummary? }`. A non-empty tracked `taskSummary` is authoritative; Orca's live title (`title`, terminal title, or `task.title`, ignoring generic agent/shell/path titles) is used only as a fallback when the tracked summary is empty or the session is untracked. `initialSummary` is included when it differs from `taskSummary`.
 
 2. **`orca_dispatch`**
    - Args: `{ clientRequestId: string, agent: string, prompt: string, projectId?: string, workspaceId?: string, name?: string, baseBranch?: string, model?: string, effort?: string, taskSummary?: string }`
@@ -77,11 +77,12 @@ All tool responses must be compact JSON (no bloated raw dumps).
    - Limit `clientRequestId` to 128 UTF-16 code units and `taskSummary` to 512. The bridge limits `trackedSessions` to 192 KiB of serialized JSON and reserves 16 KiB for the initial receipt before launch. Each identifier can use up to 4 KiB of serialized JSON. It refuses new dispatches if storage cannot accept the reservation. Status events and agent listings record completion. New dispatches prune completed sessions and prelaunch failures after 30 days. Active sessions stay in storage. Once pruned, an ID can launch again.
    - Use the repository ID that `orca_list` returns as `projectId`. Without `workspaceId`, the bridge calls `workspace.create({ projectId, name, baseBranch, agent, prompt, setup: "skip" })`. With a model, it runs `orca worktree create --repo id:<projectId> --json`. The CLI requires a model for `effort`. Worktree creation has an 11-minute timeout. Other CLI calls have a 60-second timeout.
    - If `workspaceId` is provided: launch in existing workspace via `agent.launch` (or `orca agent launch --json` when `model`/`effort` are specified).
-   - Record `{ workspaceListId, workspaceId, terminalId, sessionId, taskSummary, clientRequestId, createdAt }` in `trackedSessions` (`orca.storage`) so outbound webhooks fire for this session.
+   - Record `{ workspaceListId, workspaceId, terminalId, sessionId, taskSummary, initialSummary?, clientRequestId, createdAt }` in `trackedSessions` (`orca.storage`) so outbound webhooks fire for this session. When `taskSummary` is omitted, derive a short sanitized title (up to 120 UTF-16 code units, ANSI and control characters stripped, whitespace collapsed) from the prompt's first non-empty line.
 
 3. **`orca_send`**
    - Args: `{ terminalId: string, text: string, enter?: boolean }` (default `enter: true`)
    - **Unified on `orca terminal send` CLI** (`--text`, `--enter` when `enter !== false`, `--json`) so unfocused workspaces and multi-line bracketed paste work reliably without Host API focus restrictions.
+   - When `enter !== false`, derives a short sanitized title (up to 120 UTF-16 code units) from the first non-empty line of `text` and updates the tracked session's `taskSummary`, preserving the original dispatch summary in `initialSummary` without persisting the full prompt.
    - If the handle is stale, resolve live terminals for the tracked `workspaceListId` and include any live `terminalId` hint in the error response.
 
 4. **`orca_read`**
@@ -115,7 +116,7 @@ All tool responses must be compact JSON (no bloated raw dumps).
   - `Authorization: Bearer <webhookBearerToken>`
   - `X-Automation-Key: <webhookBearerToken>`
   - 8-second timeout, **no retry on timeout** (avoids double-waking Grok Bot).
-- Payload:
+- Payload (a non-empty tracked `taskSummary` is authoritative; a meaningful live Orca `event.title`, ignoring generic agent/shell/path titles, is used only as a fallback when the tracked summary is empty or the session is untracked; `initialSummary` is included when it differs from `taskSummary`):
   ```json
   {
     "eventId": "...",
@@ -125,6 +126,7 @@ All tool responses must be compact JSON (no bloated raw dumps).
     "repo": "...",
     "branch": "...",
     "taskSummary": "...",
+    "initialSummary": "...",
     "state": "done | needs_input | failed",
     "outcome": "success | failure | ...",
     "tail": "..."

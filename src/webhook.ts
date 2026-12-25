@@ -1,6 +1,6 @@
 import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
 import type { Operations } from './orca-ops'
-import { digest, object, strip, wireString } from './util'
+import { digest, object, resolveSummary, strip, wireString } from './util'
 
 type Event = PluginEvents['agent.status.changed']
 export function normalized(event: Event) {
@@ -99,14 +99,16 @@ export function subscribe(orca: OrcaWorkerApi, ops: Operations) {
     const w = result?.workspaces.find((w) => w.id === workspaceListId)
     const latest = resolve(event)
     if (!current() || latest.conflict || latest.key !== key) return
+    const { taskSummary, initialSummary } = resolveSummary(latest.tracked, [event.title])
     const payload = {
       eventId,
-      sessionId: event.sessionId ?? tracked?.sessionId ?? null,
+      sessionId: event.sessionId ?? latest.tracked?.sessionId ?? null,
       terminalId,
       workspaceListId,
       repo: w?.project ?? w?.name ?? null,
       branch: w?.branch ?? null,
-      taskSummary: tracked?.taskSummary ?? '',
+      taskSummary,
+      ...(initialSummary ? { initialSummary } : {}),
       state: normalized(event),
       outcome: event.mainAgent?.outcome ?? null,
       tail,

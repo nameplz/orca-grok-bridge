@@ -23,6 +23,48 @@ export function strip(text: string) {
     '',
   )
 }
+export const summaryLimit = 120
+export function sanitizeSummary(text: string, maxLength = summaryLimit): string {
+  for (const raw of strip(text).split(/\r\n|\r|\n/)) {
+    const line = raw.replace(/[\x00-\x1f\x7f-\x9f]+/g, ' ').replace(/\s+/g, ' ').trim()
+    if (!line) continue
+    if (line.length <= maxLength) return line
+    let end = maxLength - 1
+    if (end > 0 && line.charCodeAt(end - 1) >= 0xd800 && line.charCodeAt(end - 1) <= 0xdbff) end--
+    return line.slice(0, end).trimEnd() + '…'
+  }
+  return ''
+}
+const genericTitles = new Set([
+  'agent', 'aider', 'antigravity', 'bash', 'claude', 'claude code', 'cmd', 'codebuddy',
+  'codex', 'codex cli', 'console', 'copilot', 'csh', 'cursor', 'dash', 'devin', 'droid',
+  'dsh', 'fish', 'gemini', 'gemini cli', 'grok', 'hermes', 'jcode', 'kimi', 'kiro', 'ksh',
+  'mimo-code', 'muse', 'node', 'nvim', 'omp', 'opencode', 'opencode2', 'orca', 'pi',
+  'powershell', 'prime-agent', 'pwsh', 'python', 'python3', 'qoder', 'qoder-cn', 'qwen-code',
+  'screen', 'sh', 'shell', 'tcsh', 'terminal', 'tmux', 'vim', 'zcode', 'zsh',
+])
+export function meaningfulTitle(value: string | null | undefined): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const clean = sanitizeSummary(value)
+  if (!clean) return undefined
+  const stripped = clean.replace(/^[^\p{L}\p{N}/~.\\]+/u, '').trim()
+  if (!stripped || !/[\p{L}\p{N}]/u.test(stripped)) return undefined
+  if (/^(?:~\/|\.{1,2}\/|\/|[a-zA-Z]:\\)/.test(stripped)) return undefined
+  if (genericTitles.has(stripped.toLowerCase())) return undefined
+  return stripped
+}
+export function resolveSummary(
+  tracked: { taskSummary: string; initialSummary?: string } | undefined,
+  candidates: readonly (string | null | undefined)[],
+  fallback?: string | null,
+) {
+  const current = tracked?.taskSummary || undefined
+  const live = current ? undefined : candidates.map(meaningfulTitle).find((title): title is string => !!title)
+  const taskSummary = current ?? live ?? meaningfulTitle(fallback) ?? ''
+  const initial = tracked?.initialSummary ?? current
+  const initialSummary = initial && initial !== taskSummary ? initial : undefined
+  return { taskSummary, initialSummary }
+}
 export function object(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value)
 }
