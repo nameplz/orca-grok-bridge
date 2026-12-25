@@ -1570,53 +1570,96 @@ test('orca_dispatch derives sanitized taskSummary from prompt when omitted', asy
   }
 })
 
-test('webhook and orca_list prefer meaningful Orca titles while ignoring generic or stale titles', async () => {
+test('tracked taskSummary stays authoritative over stale live Orca titles while empty or untracked sessions fall back to meaningful live titles', async () => {
   const { api, host } = await mount()
   const ops = await operations(api, async () => ({ ok: true }))
-  await ops.call('orca_dispatch', { ...dispatch, taskSummary: 'Phase 1' })
-  await ops.call('orca_send', { terminalId: 't1', text: 'Phase 2' })
+  await ops.call('orca_dispatch', {
+    ...dispatch,
+    taskSummary: 'IRINA Arcade Phase 1: Common multiplayer infrastructure',
+  })
+  await ops.call('orca_send', { terminalId: 't1', text: 'Phase 2: Matchmaking' })
   const { emit, tick, posts, dispose } = webhooks(api, ops)
   try {
     let ts = 1
-    for (const title of ['✳ Claude Code', 'codex', '~/repo', 'Phase 1']) {
+    for (const title of [
+      '✳ Claude Code',
+      'codex',
+      '~/repo',
+      'IRINA Arcade Phase 1: Common multiplayer infrastructure',
+      'Implement Phase 1 multiplayer',
+      'Implement Phase 1 multiplayer | arcade-new-games',
+    ]) {
       await emit({ title, mainAgent: { state: 'done', stateStartedAt: ts++ } })
       await tick()
       const payload = JSON.parse(String(posts.at(-1)?.body))
-      assert.equal(payload.taskSummary, 'Phase 2')
-      assert.equal(payload.initialSummary, 'Phase 1')
+      assert.equal(payload.taskSummary, 'Phase 2: Matchmaking')
+      assert.equal(payload.initialSummary, 'IRINA Arcade Phase 1: Common multiplayer infrastructure')
     }
-    await emit({ title: '✳ Phase 2: Lobby sync', mainAgent: { state: 'done', stateStartedAt: ts++ } })
-    await tick()
-    const live = JSON.parse(String(posts.at(-1)?.body))
-    assert.equal(live.taskSummary, 'Phase 2: Lobby sync')
-    assert.equal(live.initialSummary, 'Phase 1')
 
-    host.respond('agents.list', { agents: [{ ...agent, title: 'codex' }] })
-    host.respond('terminal.list', { terminals: [{ id: 't1', title: 'Phase 2: Tab rename' }], truncated: false })
-    const renamed = (await ops.call('orca_list', {})) as {
+    host.respond('agents.list', {
+      agents: [{ ...agent, title: 'Implement Phase 1 multiplayer' }],
+    })
+    host.respond('terminal.list', {
+      terminals: [{ id: 't1', title: 'Implement Phase 1 multiplayer | arcade-new-games' }],
+      truncated: false,
+    })
+    const listedTracked = (await ops.call('orca_list', {})) as {
       sessions: { taskSummary?: string; initialSummary?: string }[]
     }
-    assert.equal(renamed.sessions[0]?.taskSummary, 'Phase 2: Tab rename')
-    assert.equal(renamed.sessions[0]?.initialSummary, 'Phase 1')
+    assert.equal(listedTracked.sessions[0]?.taskSummary, 'Phase 2: Matchmaking')
+    assert.equal(
+      listedTracked.sessions[0]?.initialSummary,
+      'IRINA Arcade Phase 1: Common multiplayer infrastructure',
+    )
 
-    host.respond('agents.list', { agents: [{ ...agent, title: 'Phase 1' }] })
-    host.respond('terminal.list', { terminals: [{ id: 't1' }], truncated: false })
-    const stale = (await ops.call('orca_list', {})) as {
+    await api.storage.set('trackedSessions', [
+      {
+        clientRequestId: 'empty-summary',
+        state: 'started',
+        workspaceId: 'listed',
+        workspaceListId: 'listed',
+        terminalId: 't2',
+        sessionId: 's2',
+        taskSummary: '',
+        createdAt: 1,
+      },
+    ])
+    const reloaded = await operations(api, async () => ({ ok: true }))
+    host.respond('agents.list', {
+      agents: [{ ...agent, terminalId: 't2', sessionId: 's2', title: 'codex' }],
+    })
+    host.respond('terminal.list', {
+      terminals: [{ id: 't2', title: '✳ Fallback tab title' }],
+      truncated: false,
+    })
+    const listedFallback = (await reloaded.call('orca_list', {})) as {
       sessions: { taskSummary?: string; initialSummary?: string }[]
     }
-    assert.equal(stale.sessions[0]?.taskSummary, 'Phase 2')
+    assert.equal(listedFallback.sessions[0]?.taskSummary, 'Fallback tab title')
+    assert.equal(listedFallback.sessions[0]?.initialSummary, undefined)
 
     await api.settings.set('notifyMode', 'all')
     await emit({
       sessionId: 'untracked',
       terminalId: 't9',
-      title: 'Manual session',
+      title: '✳ Manual session',
       mainAgent: { state: 'done', stateStartedAt: ts++ },
     })
     await tick()
     const untracked = JSON.parse(String(posts.at(-1)?.body))
     assert.equal(untracked.taskSummary, 'Manual session')
     assert.equal('initialSummary' in untracked, false)
+
+    await emit({
+      sessionId: 'untracked-generic',
+      terminalId: 't10',
+      title: 'codex',
+      mainAgent: { state: 'done', stateStartedAt: ts++ },
+    })
+    await tick()
+    const untrackedGeneric = JSON.parse(String(posts.at(-1)?.body))
+    assert.equal(untrackedGeneric.taskSummary, '')
+    assert.equal('initialSummary' in untrackedGeneric, false)
   } finally {
     dispose()
   }

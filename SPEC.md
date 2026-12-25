@@ -67,7 +67,7 @@ All tool responses must be compact JSON (no bloated raw dumps).
 1. **`orca_list`**
    - Args: `{ repo?: string, activeOnly?: boolean }`
    - Uses Host API (`project.list`, `workspace.list`, `agents.list`, `terminal.list`).
-   - Returns compact list of repos + sessions with `{ workspaceListId, workspaceId, repo, branch, sessionId, terminalId, agent, state, tracked, taskSummary?, initialSummary? }`. `taskSummary` reflects the current meaningful Orca title or tracked prompt summary; `initialSummary` is included when it differs from `taskSummary`.
+   - Returns compact list of repos + sessions with `{ workspaceListId, workspaceId, repo, branch, sessionId, terminalId, agent, state, tracked, taskSummary?, initialSummary? }`. A non-empty tracked `taskSummary` is authoritative; Orca's live title (`title`, terminal title, or `task.title`, ignoring generic agent/shell/path titles) is used only as a fallback when the tracked summary is empty or the session is untracked. `initialSummary` is included when it differs from `taskSummary`.
 
 2. **`orca_dispatch`**
    - Args: `{ clientRequestId: string, agent: string, prompt: string, projectId?: string, workspaceId?: string, name?: string, baseBranch?: string, model?: string, effort?: string, taskSummary?: string }`
@@ -116,7 +116,7 @@ All tool responses must be compact JSON (no bloated raw dumps).
   - `Authorization: Bearer <webhookBearerToken>`
   - `X-Automation-Key: <webhookBearerToken>`
   - 8-second timeout, **no retry on timeout** (avoids double-waking Grok Bot).
-- Payload (`taskSummary` prefers a meaningful live Orca title over the tracked current summary while ignoring generic agent/shell/path titles and stale initial titles; `initialSummary` is included when it differs from `taskSummary`):
+- Payload (a non-empty tracked `taskSummary` is authoritative; a meaningful live Orca `event.title`, ignoring generic agent/shell/path titles, is used only as a fallback when the tracked summary is empty or the session is untracked; `initialSummary` is included when it differs from `taskSummary`):
   ```json
   {
     "eventId": "...",

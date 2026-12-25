@@ -58,12 +58,10 @@ export function resolveSummary(
   candidates: readonly (string | null | undefined)[],
   fallback?: string | null,
 ) {
-  const staleInitial = tracked?.initialSummary ? sanitizeSummary(tracked.initialSummary) : undefined
-  const live = candidates
-    .map(meaningfulTitle)
-    .find((title): title is string => !!title && title !== staleInitial)
-  const taskSummary = live ?? (tracked?.taskSummary || meaningfulTitle(fallback)) ?? ''
-  const initial = tracked?.initialSummary ?? (tracked?.taskSummary || undefined)
+  const current = tracked?.taskSummary || undefined
+  const live = current ? undefined : candidates.map(meaningfulTitle).find((title): title is string => !!title)
+  const taskSummary = current ?? live ?? meaningfulTitle(fallback) ?? ''
+  const initial = tracked?.initialSummary ?? current
   const initialSummary = initial && initial !== taskSummary ? initial : undefined
   return { taskSummary, initialSummary }
 }
